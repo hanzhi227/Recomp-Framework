@@ -1,5 +1,6 @@
 """Lock-prefixed instructions and the always-atomic cmpxchg/xadd, as host atomics (guest memory is identity-mapped,
-so a guest address is a host pointer)."""
+so a guest address is a host pointer). RT_FETCH, RT_CAS and RT_EXCHANGE (runtime/cpu.h) also take operands which cross
+a boundary."""
 from capstone import x86 as X
 
 from .registers import UNSIGNED, SIZE_BITS, Unsupported
@@ -87,7 +88,7 @@ class AtomicOps:
         names["b"] = self.read(source)
         names["store_source"] = self.write(source, "a")
         names["flags"] = self.result_flags("r", size)
-        self.emit("{ %(type)s a = __atomic_fetch_add(%(pointer)s, %(b_fetch)s, __ATOMIC_SEQ_CST), b = %(b)s,"
+        self.emit("{ %(type)s a = RT_FETCH(add, %(pointer)s, %(b_fetch)s), b = %(b)s,"
                   " r = (%(type)s)(a + b); %(store_source)s cf = r < a;"
                   " of = ((~(a ^ b) & (a ^ r)) >> %(top)d) & 1; %(flags)s }" % names)
 
@@ -97,8 +98,7 @@ class AtomicOps:
         names["on_failure"] = "if (!ok) { %s }" % self.write_named(ACCUMULATOR[size], "exp")
         names["flags"] = self.result_flags("r", size)
         self.emit("{ %(type)s exp = (%(type)s)C.rax, acc = exp, r;"
-                  " int ok = __atomic_compare_exchange_n(%(pointer)s, &exp, %(new)s, 0, __ATOMIC_SEQ_CST,"
-                  " __ATOMIC_SEQ_CST); %(on_failure)s r = (%(type)s)(acc - exp); cf = acc < exp;"
+                  " int ok = RT_CAS(%(pointer)s, &exp, %(new)s); %(on_failure)s r = (%(type)s)(acc - exp); cf = acc < exp;"
                   " of = (((acc ^ exp) & (acc ^ r)) >> %(top)d) & 1; %(flags)s zf = ok; }" % names)
 
     def atomic_arithmetic(self, operation, pointer, size, ops):
@@ -119,7 +119,7 @@ class AtomicOps:
             carry_overflow = ""
         names = dict(type=UNSIGNED[size], value=value, function=function, pointer=pointer,
                      operator=OPERATOR[function], flags=self.result_flags("r", size), carry_overflow=carry_overflow)
-        self.emit("{ %(type)s b = (%(type)s)%(value)s, a = __atomic_fetch_%(function)s(%(pointer)s, b, __ATOMIC_SEQ_CST),"
+        self.emit("{ %(type)s b = (%(type)s)%(value)s, a = RT_FETCH(%(function)s, %(pointer)s, b),"
                   " r = (%(type)s)(a %(operator)s b); %(flags)s %(carry_overflow)s }" % names)
 
     def atomic_bit_test(self, operation, pointer, size, offset):
@@ -132,5 +132,5 @@ class AtomicOps:
             mask = "~((%s)1 << %s)" % (unsigned_type, bit)
         else:
             mask = "((%s)1 << %s)" % (unsigned_type, bit)
-        self.emit("{ %s a = __atomic_fetch_%s(%s, %s, __ATOMIC_SEQ_CST); cf = (a >> %s) & 1; }"
+        self.emit("{ %s a = RT_FETCH(%s, %s, %s); cf = (a >> %s) & 1; }"
                   % (unsigned_type, BIT_FETCH_FUNCTION[operation], pointer, mask, bit))

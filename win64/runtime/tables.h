@@ -23,6 +23,7 @@ extern const GSection gsections[];
 extern const int ngsections;
 extern const uint64_t gimage_base, gimage_size, gentry;
 extern const uint64_t gtls_start, gtls_end, gtls_index;
+extern const uint64_t gtls_callbacks[];   // ends with 0
 extern const char gimage_sha256[];   // SHA-256 of what the loader reads from the executable (rt_check_game_files)
 void unimpl_import(CPU *c, const char *name);
 

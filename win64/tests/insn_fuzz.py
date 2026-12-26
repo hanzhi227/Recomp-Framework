@@ -320,17 +320,17 @@ def string_trial(inputs, key, gprs):
         gprs[GPRS.index("rax")] &= 0xFF   # a value likely to occur in the buffer, so the scan can stop early
 
 
-def address_trial(inputs, address_registers, locked, gprs):
-    """Base registers point into the buffer, index registers hold small values. Atomics need aligned addresses on ARM
-    (real data is aligned), so a locked instruction gets a 64-byte aligned base and no index."""
+def address_trial(inputs, address_registers, aligned, gprs):
+    """Base registers point into the buffer, index registers hold small values. cmpxchg16b needs a 16-byte aligned
+    operand (aligned), so it gets a 64-byte aligned base and no index."""
     rnd = inputs.rnd
     for kind, register in address_registers:
         index = GPRS.index(register)
-        if kind == "b" and locked:
+        if kind == "b" and aligned:
             gprs[index] = BUF_MID + 64 * rnd.randint(-2, 2)
         elif kind == "b":
             gprs[index] = BUF_MID + rnd.randint(-64, 64)
-        elif locked:
+        elif aligned:
             gprs[index] = 0
         else:
             gprs[index] = rnd.randint(0, 16)
@@ -360,11 +360,11 @@ def write_inputs(tests, trials):
         for key, encoding, spare, address_registers, text in tests:
             for _ in range(trials):
                 gprs = [inputs.gpr() for _ in range(16)]
-                locked = text.replace("sahf; ", "").startswith("lock") or key[0] in ("xadd", "cmpxchg")
+                aligned = "cmpxchg16b" in text
                 if key[1:] == ("str",):
                     string_trial(inputs, key, gprs)
                 else:
-                    address_trial(inputs, address_registers, locked, gprs)
+                    address_trial(inputs, address_registers, aligned, gprs)
                     if key[0] in ("div", "idiv"):
                         division_trial(inputs, text, gprs)
                 gprs[GPRS.index("rsp")] = 0

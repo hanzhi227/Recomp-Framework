@@ -132,6 +132,14 @@ typedef struct {
     // CPUID reports AVX, AVX2, FMA, F16C, BMI1, BMI2, MOVBE and LZCNT (with OSXSAVE, for XGETBV), for a game compiled
     // for AVX2 and translated with them (RECOMP_AVX=1: recomp64.py --avx). 0: SSE4.2 is the newest reported
     int cpu_avx2;
+    // The guest address the game starts at, for an executable whose own entry point is a Steam wrapper's: code that
+    // unpacks itself can't be translated. It is the C runtime's startup function (WinMainCRTStartup), which the
+    // wrapper would jump to. The wrapper's check that the player owns the game is then the runtime's to make, so this
+    // needs steam_require_ownership. 0: the image's entry point
+    uint64_t entry;
+    // The executable's TLS callbacks run on each thread the game creates, before its start function, as the Windows
+    // loader does it: thread_local objects with constructors need it. 0: they aren't called
+    int tls_callbacks;
 } RtGame;
 
 extern const RtGame rt_game;

@@ -195,26 +195,41 @@ class Translator:
         starts one."""
         return self.pe.is_code(address) and (address in self.pe.pdata or not covered.contains(address))
 
+    def table_address(self, mnemonic, op_str):
+        if mnemonic in ("mov", "movsxd", "movzx"):
+            table_load = ANY_TABLE_LOAD.search(op_str)
+            if table_load:
+                return self.pe.base + int(table_load.group(1), 16)
+        return None
+
     def pdata_targets(self, code, sweep):
         """What the .pdata functions refer to outside themselves: lea targets, calls, and tail jumps."""
         pe = self.pe
         targets = set()
-        for start, (end, _unwind) in pe.pdata.items():
+        # A switch can load its table in one unwind range and store it after the
+        # epilogue in a later chained range. Track the limit across those ranges.
+        table_limits = {}
+        ranges = sorted(pe.pdata)
+        for start in ranges:
+            end = pe.pdata[start][0]
+            parent = pe.chain_parent.get(start, start)
             body = code[start - pe.text_lo:end - pe.text_lo]
             # A function's range includes its switch tables (MSVC puts them after the code, inside the .pdata range).
             # Swept as code, table bytes decode to branches with arbitrary targets, and one that happens to land on an
             # instruction boundary of a neighbouring leaf function would become a start that cuts that function in
             # two. So the sweep stops at the first table the function's own dispatch code names.
-            code_end = end
+            code_end = table_limits.get(start, end)
             for address, size, mnemonic, op_str in sweep.disasm_lite(body, start):
                 if address >= code_end:
                     break
-                if mnemonic in ("mov", "movsxd", "movzx"):
-                    table_load = ANY_TABLE_LOAD.search(op_str)
-                    if table_load:
-                        table = pe.base + int(table_load.group(1), 16)
-                        if address < table < code_end:
-                            code_end = table
+                table = self.table_address(mnemonic, op_str)
+                if table is not None and address < table:
+                    if table < end:
+                        code_end = min(code_end, table)
+                    else:
+                        part = ranges[bisect.bisect_right(ranges, table) - 1]
+                        if pe.chain_parent.get(part) == parent and table < pe.pdata[part][0]:
+                            table_limits[part] = min(table, table_limits.get(part, table))
                 if mnemonic == "lea":
                     target = lea_target(address, size, op_str)
                     if target is not None and not (start <= target < end):
@@ -342,7 +357,14 @@ class Translator:
         padding = end   # where the int3 padding after the function starts
         jumps = []
         body = code[start - pe.text_lo:end - pe.text_lo]
+        # Leaf switches also put their tables after the last case, before the padding.
+        code_end = end
         for address, size, mnemonic, op_str in sweep.disasm_lite(body, start):
+            if address >= code_end:
+                break
+            table = self.table_address(mnemonic, op_str)
+            if table is not None and address < table < code_end:
+                code_end = table
             if mnemonic == "lea":
                 target = lea_target(address, size, op_str)
                 if target is None:

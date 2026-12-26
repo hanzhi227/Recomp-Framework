@@ -1429,6 +1429,14 @@ void rt_request_screenshot(const char *path) {
     snprintf(shot_path, sizeof shot_path, "%s", path);
     shot_pending = 1;
 }
+// For the other graphics bridges: take over the requested path, if there is one
+int rt_take_screenshot_request(char path[1024]) {
+    if (!shot_pending)
+        return 0;
+    memcpy(path, shot_path, sizeof shot_path);
+    shot_pending = 0;
+    return 1;
+}
 static int screenshot(VkQueue queue, const VkPresentInfoKHR *present_info) {
     const char *path = shot_pending ? shot_path : getenv("RT_SCREENSHOT_FILE");
     if (!path || !host_device || !present_info->swapchainCount) {

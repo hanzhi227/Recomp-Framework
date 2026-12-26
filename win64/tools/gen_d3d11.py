@@ -27,10 +27,11 @@ from pathlib import Path
 HEADERS = ["d3dcommon.h", "dxgi.h", "dxgi1_2.h", "dxgi1_3.h", "dxgi1_4.h", "dxgi1_5.h", "dxgi1_6.h",
            "d3d11.h", "d3d11_1.h", "d3d11_2.h", "d3d11_3.h", "d3d11_4.h", "d3d11sdklayers.h"]
 
-# written by hand in the bridge: their structure holds WCHAR text
+# written by hand in the bridge: their structure holds WCHAR text, or (Present) RT_SCREENSHOT and RT_FPS need the call
 MANUAL = {
     ("IDXGIAdapter", "GetDesc"), ("IDXGIAdapter1", "GetDesc1"), ("IDXGIAdapter2", "GetDesc2"),
     ("IDXGIAdapter4", "GetDesc3"), ("IDXGIOutput", "GetDesc"), ("IDXGIOutput6", "GetDesc1"),
+    ("IDXGISwapChain", "Present"), ("IDXGISwapChain1", "Present1"),
 }
 
 # IUnknown is declared by the Windows headers, not by the ones read here

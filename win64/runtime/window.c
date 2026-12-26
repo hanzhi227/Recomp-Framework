@@ -10,6 +10,7 @@
 #include "cocoa.h"
 #include "game.h"
 #include <pthread.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <strings.h>
 #include <time.h>
@@ -2112,6 +2113,21 @@ void I_user32_dll_GetCursorPos(CPU *c) {
     wr32(A0 + POINT_Y, (uint32_t)y);
     RET(1);
 }
+// GetCursorInfo(CURSORINFO *): cbSize +0, flags +4, hCursor +8, ptScreenPos +16
+#define CURSORINFO_FLAGS 4
+#define CURSORINFO_CURSOR 8
+#define CURSORINFO_POSITION 16
+#define CURSOR_SHOWING 1
+void I_user32_dll_GetCursorInfo(CPU *c) {
+    uint64_t info = A0;
+    pthread_mutex_lock(&virtual_cursor_lock);
+    int showing = cursor_count >= 0;
+    pthread_mutex_unlock(&virtual_cursor_lock);
+    wr32(info + CURSORINFO_FLAGS, showing ? CURSOR_SHOWING : 0);
+    wr64(info + CURSORINFO_CURSOR, g_cursor);
+    c->rcx = info + CURSORINFO_POSITION;
+    I_user32_dll_GetCursorPos(c);
+}
 void I_user32_dll_SetCursorPos(CPU *c) {
     CURSOR_TRACE("SetCursorPos(%d,%d) from %llx\n", (int32_t)A0, (int32_t)A1, (unsigned long long)rd64(c->rsp));
     pthread_mutex_lock(&virtual_cursor_lock);
@@ -2438,6 +2454,21 @@ static uint32_t map_vk(uint32_t code, uint32_t type) {
     default:
         return 0;
     }
+}
+// VkKeyScanA(character): the key in the low byte, 1 in the high byte with Shift; -1 when no key types it
+void I_user32_dll_VkKeyScanA(CPU *c) {
+    uint16_t character = (uint8_t)A0;
+    for (uint32_t vk = 1; vk < 256; vk++) {
+        if (character && vk_char(vk, 0) == character) {
+            RET(vk);
+            return;
+        }
+        if (character && vk_char(vk, 1) == character) {
+            RET(vk | 0x100);
+            return;
+        }
+    }
+    RET(0xFFFF);
 }
 void I_user32_dll_MapVirtualKeyA(CPU *c) {
     RET(map_vk((uint32_t)A0, (uint32_t)A1));
@@ -2833,14 +2864,19 @@ void I_user32_dll_CallNextHookEx(CPU *c) {
 
 // ---------------- RT_INPUT_SCRIPT: scripted input for testing menus without a person ----------------
 // "ms:item,ms:item,...": after each delay (ms since the previous item) press a key or take a screenshot.
-// Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm.
+// Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm. A key with + or -
+// before it is only pressed or only released; move=dx/dy moves the mouse and mouse0+ / mouse0- hold and release a
+// button (0 left, 1 right, 2 middle), as raw input.
+// "@path" reads items from a file or a named pipe instead, a line at a time: a running game can be driven through it.
 // Keys go to the window the game renders into, like real key presses (window messages + DirectInput).
 #include <pthread.h>
 #include <unistd.h>
 extern uint64_t rt_last_surface_hwnd;
 void rt_request_screenshot(const char *path);
-static void *input_script(void *arg) {
-    char *script = strdup((const char *)arg);
+void rt_raw_mouse_move(int dx, int dy);   // rawinput.c
+void rt_raw_mouse_button(int button, int down);
+static void run_input_items(const char *items) {
+    char *script = strdup(items);
     char *save_ptr = NULL;
     for (char *item = strtok_r(script, ",", &save_ptr); item; item = strtok_r(NULL, ",", &save_ptr)) {
         char *colon = strchr(item, ':');
@@ -2854,6 +2890,23 @@ static void *input_script(void *arg) {
             rt_log("[input] screenshot %s\n", what + 5);
             continue;
         }
+        int dx;
+        int dy;
+        int button;
+        char change;
+        if (sscanf(what, "move=%d/%d", &dx, &dy) == 2) {
+            rt_raw_mouse_move(dx, dy);
+            continue;
+        }
+        if (sscanf(what, "mouse%d%c", &button, &change) == 2 && button >= 0 && button < 3) {
+            win_set_key(button == 2 ? 4 : button + 1, change == '+');   // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON
+            rt_raw_mouse_button(button, change == '+');
+            continue;
+        }
+        int press = *what != '-';
+        int release = *what != '+';
+        if (!press || !release)
+            what++;
         static const struct {
             const char *name;
             uint16_t mac;
@@ -2872,11 +2925,41 @@ static void *input_script(void *arg) {
         }
         rt_log("[input] %s\n", what);
         uint16_t ch = mac == 0x24 ? '\r' : mac == 0x35 ? 27 : 0;
-        win_key_from_cocoa(hwnd, (uint16_t)mac, 1, 0, &ch, ch ? 1 : 0);
-        usleep(60000);
-        win_key_from_cocoa(hwnd, (uint16_t)mac, 0, 0, NULL, 0);
+        if (press)
+            win_key_from_cocoa(hwnd, (uint16_t)mac, 1, 0, &ch, ch ? 1 : 0);
+        if (press && release)
+            usleep(60000);
+        if (release)
+            win_key_from_cocoa(hwnd, (uint16_t)mac, 0, 0, NULL, 0);
     }
     free(script);
+}
+static void *input_script(void *arg) {
+    const char *script = arg;
+    if (*script != '@') {
+        run_input_items(script);
+        return NULL;
+    }
+    // Not a FILE: exit() flushes those, and would wait for one that is blocked reading a pipe
+    int file = open(script + 1, O_RDONLY);
+    if (file < 0) {
+        rt_log("[input] can't read %s\n", script + 1);
+        return NULL;
+    }
+    char line[1024];
+    size_t length = 0;
+    char byte;
+    while (read(file, &byte, 1) == 1) {
+        if (byte != '\n') {
+            if (length < sizeof line - 1)
+                line[length++] = byte;
+            continue;
+        }
+        line[length] = 0;
+        length = 0;
+        run_input_items(line);
+    }
+    close(file);
     return NULL;
 }
 __attribute__((constructor)) static void input_script_start(void) {

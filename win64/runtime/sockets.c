@@ -1065,6 +1065,14 @@ void I_ws2_32_dll__151(CPU *c) {
         }
     RET(0);
 }
+void I_wsock32_dll__151(CPU *c) {
+    I_ws2_32_dll__151(c);
+}
+// #51 gethostbyaddr(address, length, family): no reverse lookups, the host is unknown
+void I_wsock32_dll__51(CPU *c) {
+    set_last_error(WSAHOST_NOT_FOUND);
+    RET(0);
+}
 #define WS2_NAMED(name, n)                                                                                             \
     void I_ws2_32_dll_##name(CPU *c) {                                                                                 \
         I_ws2_32_dll__##n(c);                                                                                          \
@@ -1207,6 +1215,18 @@ void I_ws2_32_dll_freeaddrinfo(CPU *c) {
         free(PTR(entry));
         entry = next;
     }
+}
+// getnameinfo(address, length, host, host size, service, service size, flags): the flags match
+void I_ws2_32_dll_getnameinfo(CPU *c) {
+    struct sockaddr_storage address;
+    socklen_t length = addr_in(A0, (uint32_t)A1, &address);
+    if (!length) {
+        RET(WSAEAFNOSUPPORT);
+        return;
+    }
+    int error = getnameinfo((struct sockaddr *)&address, length, PTR(A2), (socklen_t)A3, PTR(AN(4)),
+                            (socklen_t)(uint32_t)AN(5), (int)AN(6));
+    RET(error ? eai_err(error) : 0);
 }
 void I_ws2_32_dll_FreeAddrInfoW(CPU *c) {
     I_ws2_32_dll_freeaddrinfo(c);

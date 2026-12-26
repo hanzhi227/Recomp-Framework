@@ -733,6 +733,42 @@ API(stdio, _fdopen) {
     gfile->text = text;
     RET(G(gfile));
 }
+// freopen(name, mode, file): the same FILE on another file. Reopening stdout or stderr (a console, a log) keeps them
+// going to the runtime's log.
+API(stdio, freopen) {
+    if (!A0 || !A1 || !*(const char *)PTR(A0) || !*(const char *)PTR(A1) || strcspn(PTR(A1), ",") >= 8) {
+        ucrt_set_errno(A0 ? EINVAL : EBADF);
+        RET(0);
+        return;
+    }
+    GFile *gfile = gfile_of(A2);
+    if (!gfile) {
+        RET(0);
+        return;
+    }
+    if (gfile->std > 1) {
+        RET(A2);
+        return;
+    }
+    // Flush the old stream before a same-path reopen can truncate the file.
+    if (gfile->host_file && !gfile->std)
+        fclose(gfile->host_file);
+    gfile->host_file = NULL;
+    gfile->fd = -1;
+    uint64_t opened = open_file(PTR(A0), PTR(A1));
+    if (!opened) {
+        if (!gfile->std)
+            free(gfile);
+        RET(0);
+        return;
+    }
+    GFile *source = PTR(opened);
+    gfile->host_file = source->host_file;
+    gfile->fd = source->fd;
+    gfile->text = source->text;
+    free(source);
+    RET(A2);
+}
 API(stdio, fclose) {
     GFile *gfile = gfile_of(A0);
     if (!gfile) {
@@ -1346,6 +1382,84 @@ API(stdio, _lseek) {
 API(stdio, _lseeki64) {
     RET((uint64_t)lseek((int)A0, (off_t)A1, (int)A2));
 }
+API(stdio, _telli64) {
+    off_t position = lseek((int)A0, 0, SEEK_CUR);
+    if (position < 0)
+        ucrt_set_errno(ucrt_errno_from_host(errno));
+    RET(position);
+}
+API(stdio, _filelengthi64) {
+    struct stat st;
+    if (fstat((int)A0, &st)) {
+        ucrt_set_errno(ucrt_errno_from_host(errno));
+        RET(-1ll);
+        return;
+    }
+    RET((uint64_t)st.st_size);
+}
+// _open(path, flags, mode): Microsoft's _O_ flags have other values than the host's; _O_TEXT isn't translated
+#define MS_O_ACCESS 0x0003   // _O_RDONLY, _O_WRONLY and _O_RDWR, as on the host
+#define MS_O_APPEND 0x0008
+#define MS_O_CREAT 0x0100
+#define MS_O_TRUNC 0x0200
+#define MS_O_EXCL 0x0400
+API(stdio, _open) {
+    if (!A0 || (A1 & MS_O_ACCESS) == MS_O_ACCESS) {
+        ucrt_set_errno(EINVAL);
+        RET((uint32_t)-1);
+        return;
+    }
+    char *host_path = rt_host_path(PTR(A0));
+    if (!host_path) {
+        ucrt_set_errno(2);
+        RET((uint32_t)-1);
+        return;
+    }
+    uint32_t flags = (uint32_t)A1;
+    int host_flags = (int)(flags & MS_O_ACCESS);
+    if (flags & MS_O_APPEND)
+        host_flags |= O_APPEND;
+    if (flags & MS_O_CREAT)
+        host_flags |= O_CREAT;
+    if (flags & MS_O_TRUNC)
+        host_flags |= O_TRUNC;
+    if (flags & MS_O_EXCL)
+        host_flags |= O_EXCL;
+    int fd = open(host_path, host_flags, 0644);
+    if (fd < 0)
+        ucrt_set_errno(ucrt_errno_from_host(errno));
+    free(host_path);
+    RET((uint32_t)fd);
+}
+API(stdio, _setmaxstdio) {   // the host's limit is what counts; the UCRT accepts up to 8192
+    RET((uint32_t)((int32_t)A0 > 0 && (int32_t)A0 <= 8192 ? (int32_t)A0 : -1));
+}
+// _mktemp_s(template, size): the last six characters, XXXXXX, become a letter and five digits, to a name that is free
+API(stdio, _mktemp_s) {
+    char *name = PTR(A0);
+    size_t length = name ? strnlen(name, A1) : 0;
+    if (length < 6 || length == A1 || strcmp(name + length - 6, "XXXXXX")) {
+        if (name && A1)
+            *name = 0;
+        ucrt_set_errno(EINVAL);
+        RET(EINVAL);
+        return;
+    }
+    uint32_t number = (uint32_t)getpid() % 100000;
+    for (char letter = 'a'; letter <= 'z'; letter++) {
+        snprintf(name + length - 6, 7, "%c%05u", letter, number);
+        char *host_path = rt_host_path(name);
+        int taken = host_path && !access(host_path, F_OK);
+        free(host_path);
+        if (!taken) {
+            RET(0);
+            return;
+        }
+    }
+    *name = 0;
+    ucrt_set_errno(EEXIST);
+    RET(EEXIST);
+}
 API(stdio, _read) {
     ssize_t result = read((int)A0, PTR(A1), (uint32_t)A2);
     if (result < 0)
@@ -1522,6 +1636,15 @@ API(filesystem, _stat64i32) {
 #define STAT64_MTIME 40
 #define STAT64_CTIME 48
 #define STAT64_STRUCT_SIZE 56
+static void put_stat64(uint64_t data, const struct stat *st) {
+    memset(PTR(data), 0, STAT64_STRUCT_SIZE);
+    wr16(data + STAT_MODE, ms_mode(st));
+    wr16(data + STAT_NLINK, (uint16_t)st->st_nlink);
+    wr64(data + STAT64_SIZE, (uint64_t)st->st_size);
+    wr64(data + STAT64_ATIME, (uint64_t)st->st_atimespec.tv_sec);
+    wr64(data + STAT64_MTIME, (uint64_t)st->st_mtimespec.tv_sec);
+    wr64(data + STAT64_CTIME, (uint64_t)st->st_ctimespec.tv_sec);
+}
 API(filesystem, _stat64) {
     char *host_path = host_path_of(A0);
     struct stat st;
@@ -1533,14 +1656,17 @@ API(filesystem, _stat64) {
         return;
     }
     free(host_path);
-    uint64_t data = A1;
-    memset(PTR(data), 0, STAT64_STRUCT_SIZE);
-    wr16(data + STAT_MODE, ms_mode(&st));
-    wr16(data + STAT_NLINK, (uint16_t)st.st_nlink);
-    wr64(data + STAT64_SIZE, (uint64_t)st.st_size);
-    wr64(data + STAT64_ATIME, (uint64_t)st.st_atimespec.tv_sec);
-    wr64(data + STAT64_MTIME, (uint64_t)st.st_mtimespec.tv_sec);
-    wr64(data + STAT64_CTIME, (uint64_t)st.st_ctimespec.tv_sec);
+    put_stat64(A1, &st);
+    RET(0);
+}
+API(filesystem, _fstat64) {   // _fstat64(fd, struct _stat64 *)
+    struct stat st;
+    if (fstat((int)A0, &st)) {
+        ucrt_set_errno(ucrt_errno_from_host(errno));
+        RET((uint32_t)-1);
+        return;
+    }
+    put_stat64(A1, &st);
     RET(0);
 }
 // _splitpath(path, drive, dir, fname, ext): each output optional
@@ -1584,6 +1710,49 @@ API(filesystem, _splitpath) {
     }
     if (ext)
         strcpy(ext, dot ? dot : "");
+}
+// _splitpath_s(path, drive, size, dir, size, fname, size, ext, size): ERANGE when a part doesn't fit, all emptied
+API(filesystem, _splitpath_s) {
+    const char *path = PTR(A0);
+    char *outputs[4] = { PTR(A1), PTR(A3), PTR(AN(5)), PTR(AN(7)) };
+    size_t capacities[4] = { A2, AN(4), AN(6), AN(8) };
+    int invalid = !path;
+    for (int i = 0; i < 4; i++)
+        if ((outputs[i] == NULL) != (capacities[i] == 0))
+            invalid = 1;
+    if (invalid) {
+        for (int i = 0; i < 4; i++)
+            if (outputs[i] && capacities[i])
+                outputs[i][0] = 0;
+        ucrt_set_errno(EINVAL);
+        RET(EINVAL);
+        return;
+    }
+    const char *rest = path[0] && path[1] == ':' ? path + 2 : path;
+    const char *name = rest;
+    for (const char *cursor = rest; *cursor; cursor++)
+        if (*cursor == '\\' || *cursor == '/')
+            name = cursor + 1;
+    const char *end = name + strlen(name);
+    const char *extension = strrchr(name, '.');
+    if (!extension)
+        extension = end;
+    const char *starts[4] = { path, rest, name, extension };
+    const char *ends[4] = { rest, name, extension, end };
+    int fits = 1;
+    for (int i = 0; i < 4; i++)
+        if (outputs[i] && (size_t)(ends[i] - starts[i]) >= capacities[i])
+            fits = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!outputs[i] || !capacities[i])
+            continue;
+        size_t length = fits ? (size_t)(ends[i] - starts[i]) : 0;
+        memcpy(outputs[i], starts[i], length);
+        outputs[i][length] = 0;
+    }
+    if (!fits)
+        ucrt_set_errno(ERANGE);
+    RET(fits ? 0 : ERANGE);
 }
 // _findfirst64i32(spec, struct _finddata64i32_t *): attrib 0, time_create 8, time_access 16, time_write 24,
 // size 32 (u32), name 36 (260 chars). The handle is a host pointer to the search.

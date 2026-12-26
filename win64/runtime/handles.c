@@ -801,6 +801,7 @@ static void *thread_main(void *arg) {
     while (start_info->obj->suspended)
         pthread_cond_wait(&handles_cond, &handles_mutex);
     h_unlock();
+    rt_tls_thread_attach(start_info->cpu);
     uint64_t args[1] = { start_info->param };
     uint64_t exit_code = guest_call(start_info->cpu, start_info->start, 1, args);
     finish_thread_object(start_info->obj, exit_code);

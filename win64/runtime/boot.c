@@ -582,6 +582,10 @@ int main(int argc, char **argv) {
     rt_log("[boot] image %s\n", exe);
     if (rt_game.start_check && !rt_game.start_check())
         return 1;
+    if (rt_game.entry && !rt_game.steam_require_ownership) {
+        rt_log("[boot] rt_game.entry skips the Steam wrapper, so steam_require_ownership must be set: not starting\n");
+        return 1;
+    }
     if (!source_checked(dir) || !image_checked(exe) || !rt_steam_owned())
         return 1;
     rt_check_game_files(exe, dir);
@@ -594,9 +598,10 @@ int main(int argc, char **argv) {
     win32_init(game_argc, game_argv);
     CPU *c = cpu_new(8u << 20);
     rt_set_cur(c);
+    uint64_t entry = rt_game.entry ? rt_game.entry : gentry;
     rt_log("[boot] image at 0x%llx, entry 0x%llx, %d functions\n", (unsigned long long)gimage_base,
-           (unsigned long long)gentry, ngfuncs);
-    uint64_t result = guest_call(c, gentry, 0, NULL);
+           (unsigned long long)entry, ngfuncs);
+    uint64_t result = guest_call(c, entry, 0, NULL);
     rt_log("[boot] entry returned %llu\n", (unsigned long long)result);
     return 0;
 }

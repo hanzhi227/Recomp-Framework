@@ -146,10 +146,10 @@ static int find_part(const uint8_t *container, uint32_t size, const char *tag, P
     if (size < CONTAINER_PART_OFFSETS || read_u32(container) != fourcc("DXBC"))
         return 0;
     uint32_t part_count = read_u32(container + CONTAINER_PART_COUNT);
+    if (part_count > (size - CONTAINER_PART_OFFSETS) / 4)
+        return 0;
     for (uint32_t i = 0; i < part_count; i++) {
         uint32_t offset_position = CONTAINER_PART_OFFSETS + 4 * i;
-        if (offset_position + 4 > size)
-            return 0;
         uint32_t offset = read_u32(container + offset_position);
         if (offset > size - PART_HEADER)
             return 0;
@@ -175,6 +175,11 @@ static int fits(const Part *part, uint32_t offset, uint32_t length) {
     return offset <= part->size && length <= part->size - offset;
 }
 
+// Keep the count separate so a large table cannot wrap its byte length before the bounds check.
+static int records_fit(const Part *part, uint32_t offset, uint32_t count, uint32_t stride) {
+    return offset <= part->size && count <= (part->size - offset) / stride;
+}
+
 // ---- RDEF: constant buffers, their variables and types, and bindings ----
 // Header: buffer count and offset, binding count and offset, target (program type << 16 | major << 8 | minor << 0
 // in the low half as 0x0500), flags, creator string; shader model 5 adds "RD11" and the record sizes.
@@ -197,7 +202,7 @@ static int read_type(const Part *rdef, uint32_t offset, int shader_model_5, int 
 static int read_members(const Part *rdef, uint32_t offset, int shader_model_5, int depth, ShaderType *type) {
     if (!type->member_count)
         return 1;
-    if (!fits(rdef, offset, type->member_count * MEMBER_RECORD))
+    if (!records_fit(rdef, offset, type->member_count, MEMBER_RECORD))
         return 0;
     type->members = calloc(type->member_count, sizeof *type->members);
     type->member_names = calloc(type->member_count, sizeof *type->member_names);
@@ -254,7 +259,7 @@ static int read_buffers(const Part *rdef, int shader_model_5, Reflection *reflec
     uint32_t offset = read_u32(rdef->data + RDEF_BUFFERS);
     if (!count)
         return 1;
-    if (!fits(rdef, offset, count * BUFFER_RECORD))
+    if (!records_fit(rdef, offset, count, BUFFER_RECORD))
         return 0;
     reflection->buffers = calloc(count, sizeof *reflection->buffers);
     if (!reflection->buffers)
@@ -272,7 +277,7 @@ static int read_buffers(const Part *rdef, int shader_model_5, Reflection *reflec
         buffer->type = read_u32(record + 20);
         if (!buffer->variable_count)
             continue;
-        if (!fits(rdef, variables, buffer->variable_count * variable_record))
+        if (!records_fit(rdef, variables, buffer->variable_count, variable_record))
             return 0;
         buffer->variables = calloc(buffer->variable_count, sizeof *buffer->variables);
         if (!buffer->variables)
@@ -292,7 +297,7 @@ static int read_bindings(const Part *rdef, Reflection *reflection) {
     uint32_t offset = read_u32(rdef->data + RDEF_BINDINGS);
     if (!count)
         return 1;
-    if (!fits(rdef, offset, count * BINDING_RECORD))
+    if (!records_fit(rdef, offset, count, BINDING_RECORD))
         return 0;
     reflection->bindings = calloc(count, sizeof *reflection->bindings);
     if (!reflection->bindings)
@@ -336,7 +341,7 @@ static int read_signature(const Part *part, ElementForm form, Signature *signatu
     uint32_t element_size = form == ELEMENTS_PLAIN ? 24 : form == ELEMENTS_WITH_STREAM ? 28 : 32;
     if (!count)
         return 1;
-    if (!fits(part, offset, count * element_size))
+    if (!records_fit(part, offset, count, element_size))
         return 0;
     signature->parameters = calloc(count, sizeof *signature->parameters);
     if (!signature->parameters)
@@ -410,6 +415,8 @@ static void free_reflection(Reflection *reflection) {
 
 // The layout of a compiled shader, or NULL when the container can't be read.
 static Reflection *read_shader(const uint8_t *data, uint32_t size) {
+    if (size < CONTAINER_PART_OFFSETS)
+        return NULL;
     Reflection *reflection = calloc(1, sizeof *reflection);
     if (!reflection)
         return NULL;
@@ -421,7 +428,7 @@ static Reflection *read_shader(const uint8_t *data, uint32_t size) {
     memcpy(reflection->container, data, size);
     const uint8_t *container = reflection->container;
     Part rdef;
-    int read = read_u32(container) == fourcc("DXBC") && size >= CONTAINER_PART_OFFSETS &&
+    int read = read_u32(container) == fourcc("DXBC") &&
                read_u32(container + CONTAINER_SIZE) <= size;
     if (read && find_part(container, size, "RDEF", &rdef))
         read = read_resource_definitions(&rdef, reflection);

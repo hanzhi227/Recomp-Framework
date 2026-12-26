@@ -47,6 +47,7 @@ uint64_t guest_call(CPU *c, uint64_t addr, int nargs, const uint64_t *args);
 
 // per-thread state (teb.c)
 void teb_init(CPU *c);
+void rt_tls_thread_attach(CPU *c);   // rt_game.tls_callbacks: on a new guest thread, before its start function
 CPU *rt_cur(void);
 void rt_set_cur(CPU *c);
 uint32_t rt_thread_id(void);

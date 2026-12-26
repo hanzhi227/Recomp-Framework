@@ -253,7 +253,8 @@ class IntegerOps:
             self.emit("{ uint64_t v = %s; zf = v == 0; if (v) %s }"
                       % (value, self.write(destination, "%d - __builtin_clz%s(v)" % (highest, suffix))))
         elif mnemonic == "popcnt":
-            self.emit("{ uint64_t v = %s; %s zf = v == 0; cf = 0; }"
+            # POPCNT clears PF. A byte with one bit set has odd parity.
+            self.emit("{ uint64_t v = %s; %s zf = v == 0; cf = 0; sf = 0; of = 0; pr = 1; }"
                       % (value, self.write(destination, "__builtin_popcount%s(v)" % suffix)))
         elif mnemonic == "tzcnt":
             # GCC emits it (rep bsf) for __builtin_ctz even without -mbmi; same result as bsf for v != 0
@@ -274,7 +275,7 @@ class IntegerOps:
             else:
                 memory, register = second, first
             unsigned_type = UNSIGNED[memory.size]
-            self.emit("{ %s v = __atomic_exchange_n((%s *)(uintptr_t)%s, %s, __ATOMIC_SEQ_CST); %s }"
+            self.emit("{ %s v = RT_EXCHANGE((%s *)(uintptr_t)%s, %s); %s }"
                       % (unsigned_type, unsigned_type, self.address(memory), self.read(register),
                          self.write(register, "v")))
             return

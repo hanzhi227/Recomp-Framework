@@ -11,6 +11,7 @@
 #include "rt.h"
 #include "game.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include "host/time.h"
 #include "host/audio.h"
@@ -120,6 +121,7 @@ typedef struct Voice {
     uint64_t flushed_contexts[MAX_QUEUED];   // contexts whose OnBufferEnd is still owed
     int flushed_count;
     float in_peak;   // trace: loudest sample read from its buffers since the last report
+    uint32_t starved;   // trace: frames it had nothing queued for since the last report
     // outputs: submixes, NULL = the master
     struct Voice *sends[MAXSEND];
     int send_count;
@@ -334,8 +336,10 @@ static int mix_voice(Voice *voice, float *out, int frames, Ev *events, int max_e
                 events[count++] = (Ev){ ON_BUFFER_START, voice->queue[0].context };
             }
         }
-        if (!voice->queued)
+        if (!voice->queued) {
+            voice->starved += (uint32_t)(frames - i);
             break;   // starved: the rest of the pass is silent
+        }
         Buf *buffer = &voice->queue[0];
         uint64_t frame = (uint64_t)voice->position;
         uint64_t last = play_end(buffer) ? play_end(buffer) - 1 : 0;
@@ -686,6 +690,7 @@ static const float *apply_fx(CPU *cpu, Voice *voice, const float *in, uint32_t *
 #define RING (OUT_RATE / 2)   // 500 ms
 static float ring[RING * 2];
 static _Atomic uint64_t ring_written, ring_read;
+static _Atomic uint64_t ring_missed;   // trace: frames the device wanted before they were mixed
 static HostAudioStream *out_stream;
 static void out_cb(void *context, float *const *channels, uint32_t frames) {
     float *out = channels[0];
@@ -698,6 +703,7 @@ static void out_cb(void *context, float *const *channels, uint32_t frames) {
         out[2 * i + 1] = ring[2 * slot + 1];
     }
     memset(out + 2 * count, 0, (frames - count) * 8);
+    ring_missed += frames - count;
     ring_read = read + count;
 }
 static int out_open(void) {
@@ -884,8 +890,9 @@ static void *audio_main(void *arg) {
                         if (voice->kind == V_SOURCE)
                             source_voices++;
                     rt_log("[xaudio2] trace: %d source voices, %d started, master vol %.2f, output peak %.3f, reverb "
-                           "peak %.3f, have_out %d\n",
-                           source_voices, source_count, master_volume, peak, fx_peak, have_out);
+                           "peak %.3f, have_out %d, device missed %.0f ms\n",
+                           source_voices, source_count, master_volume, peak, fx_peak, have_out,
+                           (double)atomic_exchange(&ring_missed, 0) * 1000 / OUT_RATE);
                     fx_peak = 0;
                     int shown = 0;
                     for (Voice *voice = engine->voices; voice && shown < 12; voice = voice->next)
@@ -893,12 +900,14 @@ static void *audio_main(void *arg) {
                             shown++;
                             rt_log(
                                 "[xaudio2]   voice %p fmt 0x%x %uch %uHz block %u mixable %d vol %.2f chvol %.2f/%.2f "
-                                "ratio %.2f sends %d (matrix %s) effects %d queued %d played %llu, input peak %.3f\n",
+                                "ratio %.2f sends %d (matrix %s) effects %d queued %d played %llu, input peak %.3f, starved %.0f ms\n",
                                 (void *)voice, voice->format, voice->channels, voice->rate, voice->block_align,
                                 mixable(voice), voice->volume, voice->channel_volumes[0], voice->channel_volumes[1],
                                 voice->ratio, voice->send_count, voice->send_matrix_set[0] ? "set" : "default",
-                                voice->fx_count, voice->queued, (unsigned long long)voice->played, voice->in_peak);
+                                voice->fx_count, voice->queued, (unsigned long long)voice->played, voice->in_peak,
+                                voice->starved * 1000.0 / OUT_RATE);
                             voice->in_peak = 0;
+                            voice->starved = 0;
                         }
                     pthread_mutex_unlock(&engine_mutex);
                     peak = 0;
@@ -1678,6 +1687,18 @@ uint32_t xaudio2_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv) {
     // CLSID_XAudio2 (2.7) {5A508685-...}, CLSID_XAudio2_Debug (2.7) {DB05EA35-...}
     if (clsid_data1 != 0x5A508685u && clsid_data1 != 0xDB05EA35u)
         return REGDB_E_CLASSNOTREG;
+#ifdef RT_XAUDIO2_8
+    // The singleton cannot expose both layouts at once. A 2.7 caller would dispatch
+    // Initialize through the modern CreateSourceVoice slot.
+    if (g_engine && g_engine->refs && version_2_9) {
+        wr64(ppv, 0);
+        return E_NOINTERFACE;
+    }
+    int switching_version = version_2_9;
+    version_2_9 = 0;
+    if (g_engine && !g_engine->refs)
+        g_engine->vtbl = G(engine_vtable);
+#endif
     pthread_once(&vtables_once, build_vtables);
     if (!g_engine) {
         Engine *engine = calloc(1, sizeof *engine);
@@ -1689,6 +1710,10 @@ uint32_t xaudio2_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv) {
         rt_log("[xaudio2] engine created (2.7)\n");
     }
     static int released_before;
+#ifdef RT_XAUDIO2_8
+    if (switching_version)
+        released_before = 1;
+#endif
     if (g_engine->refs == 0 && released_before++) {
         // The previous instance was fully released: hand out a fresh one, as XAudio2Create would. Its voices die with
         // it (unlinked, not freed: the guest may still hold stale pointers), and a new engine starts out running.
@@ -1718,6 +1743,15 @@ void I_xaudio2_9_dll_XAudio2Create(CPU *c) {
         return;
     }
     pthread_once(&vtables_once, build_vtables);
+#ifdef RT_XAUDIO2_8
+    if (g_engine && g_engine->refs && !version_2_9) {
+        wr64(out, 0);
+        RET(XAUDIO2_E_INVALID_CALL);
+        return;
+    }
+    if (g_engine && !g_engine->refs)
+        g_engine->vtbl = G(engine29_vtable);
+#endif
     version_2_9 = 1;
     if (!g_engine) {
         Engine *engine = calloc(1, sizeof *engine);
@@ -1744,6 +1778,13 @@ void I_xaudio2_9_dll_XAudio2Create(CPU *c) {
     wr64(out, G(g_engine));
     RET(S_OK);
 }
+#ifdef RT_XAUDIO2_8
+// GetProcAddress resolves exports by DLL name. Both versions use the same voice and engine layouts.
+void I_xaudio2_8_dll_XAudio2Create(CPU *c) {
+    I_xaudio2_9_dll_XAudio2Create(c);
+}
+#endif
+
 static void new_xapo(CPU *c, int kind) {
     static pthread_once_t xapo_vtable_once = PTHREAD_ONCE_INIT;
     pthread_once(&xapo_vtable_once, build_xapo_vtable);

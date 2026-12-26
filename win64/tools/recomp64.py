@@ -207,6 +207,9 @@ def write_exe_tables(outdir, pe, import_names):
         tls = pe.tls or dict(start=0, end=0, index=0, callbacks=[], zero=0)
         f.write("const uint64_t gtls_start = 0x%xull, gtls_end = 0x%xull, gtls_index = 0x%xull;\n"
                 % (tls["start"], tls["end"], tls["index"]))
+        # called on each new thread when the game asks for it (rt_game.tls_callbacks)
+        f.write("const uint64_t gtls_callbacks[] = { %s };\n"
+                % ", ".join("0x%xull" % address for address in [*tls["callbacks"], 0]))
         f.write('const char gimage_sha256[] = "%s";\n' % pe.loaded_sha256)
 
 

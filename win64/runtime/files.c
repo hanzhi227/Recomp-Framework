@@ -1668,6 +1668,28 @@ void I_kernel32_dll_SystemTimeToTzSpecificLocalTime(CPU *c) {
     put_systime(A2, &tm, ms);
     RET(1);
 }
+// TzSpecificLocalTimeToSystemTime(tz or NULL, *local, *utc): a given zone applies its base Bias only
+void I_kernel32_dll_TzSpecificLocalTimeToSystemTime(CPU *c) {
+    time_t local_time;
+    uint32_t ms;
+    struct tm tm;
+    if (!get_systime(A1, &local_time, &ms)) {
+        set_last_error(ERR_INVALID_PARAMETER);
+        RET(0);
+        return;
+    }
+    time_t unix_time;
+    if (A0) {
+        unix_time = local_time + (time_t)(int32_t)rd32(A0) * 60;
+    } else {
+        gmtime_r(&local_time, &tm);
+        tm.tm_isdst = -1;
+        unix_time = mktime(&tm);
+    }
+    gmtime_r(&unix_time, &tm);
+    put_systime(A2, &tm, ms);
+    RET(1);
+}
 // TIME_ZONE_INFORMATION (172 bytes): Bias +0, StandardName[32] +4, StandardDate +68, StandardBias +84,
 // DaylightName[32] +88, DaylightDate +152, DaylightBias +168. The current offset is reported as a fixed bias.
 void I_kernel32_dll_GetTimeZoneInformation(CPU *c) {

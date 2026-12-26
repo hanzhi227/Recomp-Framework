@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <os/lock.h>
 
 // Clang vector types: packed SSE ops are emitted as whole-vector expressions on these members, so a
 // cached XMM register stays in one NEON register (per-lane loops over the arrays made LLVM split it into two
@@ -342,6 +343,52 @@ static inline __attribute__((always_inline)) void wrx(uint64_t a, XMM v) {
     memcpy((void *)(uintptr_t)a, &v, 16);
 }
 #endif
+// ---- atomic instructions ----
+// x86 lets a locked instruction or xchg straddle any boundary; an arm64 atomic faults when its operand crosses 16
+// bytes. Those rare operands (counters in a packed arena, say) go through one lock instead.
+// shortcut: atomic against other locked instructions, not against a plain store to the same straddling operand,
+// upgrade if a game mixes the two.
+typedef enum { RT_RMW_add, RT_RMW_sub, RT_RMW_or, RT_RMW_and, RT_RMW_xor, RT_RMW_exchange } RtRmw;
+__attribute__((weak)) os_unfair_lock rt_straddle_lock = OS_UNFAIR_LOCK_INIT;
+__attribute__((weak, noinline, cold)) uint64_t rt_straddle_rmw(void *operand, size_t size, RtRmw operation, uint64_t v) {
+    uint64_t old = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    os_unfair_lock_lock(&rt_straddle_lock);
+    memcpy(&old, operand, size);
+    uint64_t new_value = operation == RT_RMW_add   ? old + v
+                         : operation == RT_RMW_sub ? old - v
+                         : operation == RT_RMW_or  ? old | v
+                         : operation == RT_RMW_and ? old & v
+                         : operation == RT_RMW_xor ? old ^ v
+                                                   : v;
+    memcpy(operand, &new_value, size);
+    os_unfair_lock_unlock(&rt_straddle_lock);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return old;
+}
+__attribute__((weak, noinline, cold)) int rt_straddle_cas(void *operand, size_t size, void *expected, uint64_t v) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    os_unfair_lock_lock(&rt_straddle_lock);
+    int equal = !memcmp(operand, expected, size);
+    if (equal)
+        memcpy(operand, &v, size);
+    else
+        memcpy(expected, operand, size);
+    os_unfair_lock_unlock(&rt_straddle_lock);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return equal;
+}
+#define RT_STRADDLES(p) __builtin_expect(((uintptr_t)(p) & 15) + sizeof *(p) > 16, 0)
+#define RT_FETCH(operation, p, v)                                                                                      \
+    (RT_STRADDLES(p) ? (__typeof__(*(p)))rt_straddle_rmw(p, sizeof *(p), RT_RMW_##operation, v)                        \
+                     : __atomic_fetch_##operation(p, v, __ATOMIC_SEQ_CST))
+#define RT_EXCHANGE(p, v)                                                                                              \
+    (RT_STRADDLES(p) ? (__typeof__(*(p)))rt_straddle_rmw(p, sizeof *(p), RT_RMW_exchange, v)                           \
+                     : __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST))
+#define RT_CAS(p, expected, v)                                                                                         \
+    (RT_STRADDLES(p) ? rt_straddle_cas(p, sizeof *(p), expected, v)                                                    \
+                     : __atomic_compare_exchange_n(p, expected, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+
 // Stack accesses (rsp-relative, emitted by the translator as rds*/wrs*) are thread-private: plain loads/stores.
 static inline __attribute__((always_inline)) uint8_t rds8(uint64_t a) {
     return *(uint8_t *)(uintptr_t)a;

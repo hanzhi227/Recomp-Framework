@@ -1,5 +1,6 @@
 // Windows thread/process environment blocks for guest threads (reached through gs:).
 #include "rt.h"
+#include "game.h"
 #include <pthread.h>
 #include <sys/mman.h>
 
@@ -64,6 +65,21 @@ uint32_t get_last_error(void) {
 }
 
 uint64_t g_process_heap;   // set by the kernel32 layer
+
+// tables.c of a game translated before the translator wrote them has no callbacks
+__attribute__((weak)) const uint64_t gtls_callbacks[] = { 0 };
+
+// The Windows loader calls the executable's TLS callbacks on every new thread before its start function. MSVC's
+// constructs the thread's thread_local objects that way; the main thread's are made by the C runtime's startup.
+#define DLL_THREAD_ATTACH 2
+void rt_tls_thread_attach(CPU *c) {
+    if (!rt_game.tls_callbacks)
+        return;
+    for (int i = 0; gtls_callbacks[i]; i++) {
+        uint64_t arguments[3] = { gimage_base, DLL_THREAD_ATTACH, 0 };
+        guest_call(c, gtls_callbacks[i], 3, arguments);
+    }
+}
 
 void teb_init(CPU *c) {
     if (!peb) {

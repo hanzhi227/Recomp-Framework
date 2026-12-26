@@ -43,7 +43,11 @@ LANES = {
     "minps": ("f", 4, "a < b ? a : b"), "maxps": ("f", 4, "a > b ? a : b"),
     "minpd": ("d", 2, "a < b ? a : b"), "maxpd": ("d", 2, "a > b ? a : b"),
     "sqrtps": ("f", 4, "sqrtf(b)"), "sqrtpd": ("d", 2, "sqrt(b)"),
-    "rcpps": ("f", 4, "1.0f / b"), "rsqrtps": ("f", 4, "1.0f / sqrtf(b)"),
+    # RCPPS and RSQRTPS treat subnormal inputs as signed zero regardless of MXCSR.
+    # RCPPS also flushes tiny results, including reciprocals of very large normal values.
+    "rcpps": ("f", 4, "fabsf(b) < 0x1p-126f ? copysignf(INFINITY, b) : "
+                      "fabsf(b) > 0x1p126f ? copysignf(0.0f, b) : 1.0f / b"),
+    "rsqrtps": ("f", 4, "fabsf(b) < 0x1p-126f ? copysignf(INFINITY, b) : 1.0f / sqrtf(b)"),
 }
 
 # whole-vector forms (clang vector extensions; see XMM in cpu.h), used instead of LANES where they exist:
