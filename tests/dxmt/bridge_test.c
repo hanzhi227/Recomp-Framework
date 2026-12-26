@@ -16,6 +16,7 @@
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #undef interface
+#include "game.h"
 #include "rt.h"
 
 // ---------------- the runtime's side, as far as the bridge needs it ----------------
@@ -27,7 +28,14 @@ void rt_log(const char *format, ...) {
     va_end(arguments);
 }
 
+const RtGame rt_game = { .exe = "Test.exe", .win_dir = "C:\\Games\\Test" };
+
 int (*rt_unknown_call)(CPU *c, uint64_t target);
+uint64_t rt_last_surface_hwnd;
+int rt_take_screenshot_request(char path[1024]) {
+    (void)path;
+    return 0;
+}
 
 // The Objective-C runtime, declared here: its own headers define BOOL differently from the Windows headers.
 void objc_msgSend(void);
@@ -457,12 +465,37 @@ typedef struct {
     UINT Flags;
 } GuestAdapterDescription1;
 
+static void test_gpu_preference(IDXGIFactory1 *factory) {
+    IDXGIFactory6 *factory6 = NULL;
+    uint64_t result = call_method(factory, METHOD(IDXGIFactory1, QueryInterface), 3, P(factory),
+                                  P(&IID_IDXGIFactory6), P(&factory6));
+    check("QueryInterface for IDXGIFactory6", (uint32_t)result == 0 && factory6);
+    if (!factory6)
+        return;
+
+    // The IID is in the last argument register and the adapter pointer is on the guest stack.
+    IDXGIAdapter1 *adapter = NULL;
+    result = call_method(factory6, METHOD(IDXGIFactory6, EnumAdapterByGpuPreference), 5, P(factory6),
+                         (uint64_t)0, (uint64_t)DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, P(&IID_IDXGIAdapter1),
+                         P(&adapter));
+    check("EnumAdapterByGpuPreference", (uint32_t)result == 0 && adapter);
+    if (adapter) {
+        GuestAdapterDescription1 description = {0};
+        result = call_method(adapter, METHOD(IDXGIAdapter1, GetDesc1), 2, P(adapter), P(&description));
+        check("the preferred adapter is usable hardware",
+              (uint32_t)result == 0 && description.VendorId && !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE));
+        call_method(adapter, METHOD(IDXGIAdapter1, Release), 1, P(adapter));
+    }
+    call_method(factory6, METHOD(IDXGIFactory6, Release), 1, P(factory6));
+}
+
 static void test_dxgi(void) {
     IDXGIFactory1 *factory = NULL;
     uint64_t result = call_export(I_dxgi_dll_CreateDXGIFactory1, 2, P(&IID_IDXGIFactory1), P(&factory));
     check("CreateDXGIFactory1", (uint32_t)result == 0 && factory);
     if (!factory)
         return;
+    test_gpu_preference(factory);
     IDXGIAdapter1 *adapter = NULL;
     result = call_method(factory, METHOD(IDXGIFactory1, EnumAdapters1), 3, P(factory), (uint64_t)0, P(&adapter));
     check("IDXGIFactory1::EnumAdapters1", (uint32_t)result == 0 && adapter);

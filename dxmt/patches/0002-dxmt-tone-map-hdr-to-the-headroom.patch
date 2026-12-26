@@ -1,0 +1,58 @@
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index c52a949..d1f2ae2 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -284,7 +284,7 @@ float EETF(float E, float Lw, float Lb, float Lmax, float Lmin) {
+   E = (E - pq_Lb) / pqdiff_LwLb;
+   float KS = 1.5 * max_lum - 0.5;
+   float b = min_lum;
+-  if (E >= KS) {
++  if (E >= KS && KS < 1) {
+     float T = (E - KS) /  (1 - KS);
+     float T_2 = T * T;
+     float T_3 = T_2 * T;
+@@ -353,7 +353,7 @@ float3 to_srgb(float3 linear) {
+   if (present_with_hdr_metadata) {
+     // tone mapping: BT.2408 EETF + maxRGB
+     float max_content_luminance = meta.max_content_luminance;
+-    float min_content_luminance = 1; // in case of division by 0
++    float min_content_luminance = 0;
+     float max_display_luminance = meta.max_display_luminance;
+     float min_display_luminance = 0;
+     float3 clamped = clamp(output_rgb, float3(min_content_luminance), float3(max_content_luminance));
+@@ -362,7 +362,7 @@ float3 to_srgb(float3 linear) {
+     float maxRGB2 = EETF(
+       maxRGB, max_content_luminance, min_content_luminance, max_display_luminance, min_display_luminance
+     );
+-    output_rgb = pq_to_linear(maxRGB2) / pq_to_linear(maxRGB) * clamped;
++    output_rgb = pq_to_linear(maxRGB2) / max(pq_to_linear(maxRGB), 1e-4f) * clamped;
+   }
+   output_rgb *= edr_scale;
+   if (present_hdr_pq)
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index e5aec04..9137f4b 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -121,7 +121,7 @@ Presenter::synchronizeLayerProperties() {
+                                                    : nullptr;
+   if (unlikely(!pso_valid.test_and_set())) {
+     frame_presented_.wait(frame_requested_);
+-    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
++    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr, sample_count_ > 1, gamma_version_ != 0);
+     layer_.setProps(layer_props_);
+     layer_.setColorSpace(final_colorspace);
+   }
+@@ -133,8 +133,11 @@ Presenter::synchronizeLayerProperties() {
+   metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
+ 
+   if (is_hdr) {
+-    metadata.edr_scale = display_edr_value_.maximum_edr_color_component_value /
+-                display_edr_value_.maximum_potential_edr_color_component_value;
++    // The headroom falls as the screen's brightness rises. Scaling the picture by it dims everything (13 times at
++    // 1.2 of 16), so tone-map what doesn't fit instead: 100 nits stay the screen's white. Without metadata the
++    // brightest content is what IDXGIOutput6::GetDesc1 promised.
++    metadata.max_content_luminance = metadata.max_display_luminance;
++    metadata.max_display_luminance = std::max(display_edr_value_.maximum_edr_color_component_value, 1.0f) * 100;
+ 
+     if (hdr_metadata) {
+       metadata.max_content_luminance = std::max<uint32_t>(

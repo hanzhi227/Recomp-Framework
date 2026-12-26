@@ -1,0 +1,254 @@
+DXMT: write-only dispatches need no barrier between them when a game says so
+
+d3d11.relaxedBarriers, as in DXVK, leaves out the barrier between two writes of a UAV when both shaders only
+write it. God of War fills a volume with 384 dispatches, each its own block, and turns the barriers off through the
+graphics driver's extensions (NVAPI, AGS), which are not there: 81.8 -> 93.6 fps at the axe scene on an M5 Pro.
+The game list matches the Windows path in DXMT_APP_PATH, which a native host sets.
+
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxmt_context.hpp"
++#include "config/config.hpp"
+ #include "Metal.hpp"
+ #include "dxmt_command_queue.hpp"
+ #include "dxmt_deptrack.hpp"
+@@ -40,6 +41,9 @@
+     tile_barrier_cmd(device, lib, *this),
+     timestamp_state_(device),
+     queue_(queue) {
++  if (Config::getInstance().getOption<bool>("d3d11.relaxedBarriers", false))
++    default_barrier_control_bits_ = kIntrapassControlBitIgnoreWriteOnlyUAVWaW;
++  setIntrapassBarrierControl(0);
+   dummy_sampler_info_.support_argument_buffers = true;
+   dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
+   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -46,7 +46,8 @@
+ constexpr size_t kEncodingContextCPUHeapSize = 0x100000;
+ constexpr size_t kEncodingContextCPUHeapLifetime = 600;
+ 
+-constexpr auto kIntrapassControlBitIgnoreUAVWaW = 1ull << 1;
++constexpr auto kIntrapassControlBitIgnoreUAVWaW = 0b110ull;
++constexpr auto kIntrapassControlBitIgnoreWriteOnlyUAVWaW = 0b100ull;
+ 
+ inline std::size_t
+ align_forward_adjustment(const void *const ptr, const std::size_t &alignment) noexcept {
+@@ -820,7 +821,7 @@
+ 
+   void
+   setIntrapassBarrierControl(uint64_t control_bits) {
+-    intrapass_barrier_control_bits_ = control_bits;
++    intrapass_barrier_control_bits_ = control_bits | default_barrier_control_bits_;
+   }
+ 
+   ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
+@@ -924,6 +925,7 @@
+   WMT::Reference<WMT::Event> barrier_event_;
+   uint64_t barrier_index_ = 0;
+ 
++  uint64_t default_barrier_control_bits_ = 0;
+   uint64_t intrapass_barrier_control_bits_ = 0;
+ 
+   CommandQueue& queue_;
+@@ -973,6 +975,12 @@
+   entry.buffer = {};
+   entry.texture = std::move(texture);
+   entry.viewId = viewId;
++}
++
++// index of the kBarrierType bit for a write after a write
++constexpr unsigned
++uavBarrierKind(int flags) {
++  return !(flags & ResourceAccess::UAV) ? 0 : (flags & ResourceAccess::Read) ? 1 : 2;
+ }
+ 
+ template <PipelineStage stage>
+@@ -983,7 +991,7 @@
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+     tracker.accessExclusivePreRaster(
+-        id, current_encoder->fence_wait_vertex, barrier_state, flags & ResourceAccess::UAV
++        id, current_encoder->fence_wait_vertex, barrier_state, uavBarrierKind(flags)
+     );
+   else
+     tracker.accessSharedPreRaster(id, current_encoder->fence_wait_vertex, barrier_state);
+@@ -996,7 +1004,7 @@
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+     tracker.accessExclusive(
+-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
++        currentEncoderId(), current_encoder->fence_wait, barrier_state, uavBarrierKind(flags)
+     );
+   else
+     tracker.accessShared(currentEncoderId(), current_encoder->fence_wait, barrier_state);
+@@ -1009,7 +1017,7 @@
+   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
+   if (flags & ResourceAccess::Write)
+     tracker.accessExclusiveFragment(
+-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
++        currentEncoderId(), current_encoder->fence_wait, barrier_state, uavBarrierKind(flags)
+     );
+   else
+     tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
+--- a/src/dxmt/dxmt_deptrack.cpp
++++ b/src/dxmt/dxmt_deptrack.cpp
+@@ -23,11 +23,13 @@
+ 
+ void
+ GenericAccessTracker::accessExclusive(
+-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, unsigned kind
+ ) {
++  kind = overlapKind(kind);
++  bool wasShared = isShared;
+   isShared = 0;
+   if (exclusive_ == id) {
+-    barrier_state.barrierSet |= (1 << uav);
++    barrier_state.barrierSet |= wasShared ? kBarrierTypeRW : (1 << kind);
+     return;
+   }
+   if (shared_.isLastAccess(id)) {
+@@ -80,8 +82,9 @@
+ 
+ void
+ GenericAccessTracker::accessExclusivePreRaster(
+-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, unsigned kind
+ ) {
++  kind = overlapKind(kind);
+   auto last_exclusive = exclusive_;
+   exclusive_ = id;
+ 
+@@ -90,9 +93,9 @@
+     lastWriteFromPreRaster = 1;
+     if (!isShared && !isSharedPreRaster) {
+       if (last)
+-        barrier_state.barrierPreRasterSet |= (1 << uav);
++        barrier_state.barrierPreRasterSet |= (1 << kind);
+       else
+-        barrier_state.barrierPreRasterAfterFragmentSet |= (1 << uav);
++        barrier_state.barrierPreRasterAfterFragmentSet |= (1 << kind);
+       return;
+     }
+     if (isSharedPreRaster) {
+@@ -107,7 +110,7 @@
+   }
+   if (last_exclusive == id) {
+     if (!isShared && !isSharedPreRaster) {
+-      barrier_state.barrierPreRasterSet |= (1 << uav);
++      barrier_state.barrierPreRasterSet |= (1 << kind);
+     }
+     if (isSharedPreRaster) {
+       isSharedPreRaster = 0;
+@@ -177,8 +180,9 @@
+ 
+ void
+ GenericAccessTracker::accessExclusiveFragment(
+-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
++    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, unsigned kind
+ ) {
++  kind = overlapKind(kind);
+   auto last_exclusive = exclusive_;
+   exclusive_ = id;
+   if (last_exclusive == id) {
+@@ -186,9 +190,9 @@
+     lastWriteFromPreRaster = 0;
+     if (!isShared && !isSharedPreRaster) {
+       if (last)
+-        barrier_state.barrierFragmentAfterPreRasterSet |= (1 << uav);
++        barrier_state.barrierFragmentAfterPreRasterSet |= (1 << kind);
+       else
+-        barrier_state.barrierSet |= (1 << uav);
++        barrier_state.barrierSet |= (1 << kind);
+       return;
+     }
+     if (isSharedPreRaster) {
+@@ -204,7 +208,7 @@
+   lastWriteFromPreRaster = 0;
+   if (last_exclusive == id - 1) {
+     if (!isShared && !isSharedPreRaster) {
+-      barrier_state.barrierFragmentAfterPreRasterSet |= (1 << uav);
++      barrier_state.barrierFragmentAfterPreRasterSet |= (1 << kind);
+       return;
+     }
+     if (isSharedPreRaster) {
+--- a/src/dxmt/dxmt_deptrack.hpp
++++ b/src/dxmt/dxmt_deptrack.hpp
+@@ -256,24 +256,25 @@
+ 
+ constexpr auto kBarrierTypeRW = 1 << 0;
+ constexpr auto kBarrierTypeWaW = 1 << 1;
++constexpr auto kBarrierTypeWaWWriteOnly = 1 << 2; // both accesses only write
+ 
+ struct EncoderBarrierState {
+-  uint64_t barrierSet                       : 2 = 0;
+-  uint64_t barrierPreRasterSet              : 2 = 0;
+-  uint64_t barrierFragmentAfterPreRasterSet : 2 = 0;
+-  uint64_t barrierPreRasterAfterFragmentSet : 2 = 0;
+-  uint64_t reserved                         : 56;
++  uint64_t barrierSet                       : 3 = 0;
++  uint64_t barrierPreRasterSet              : 3 = 0;
++  uint64_t barrierFragmentAfterPreRasterSet : 3 = 0;
++  uint64_t barrierPreRasterAfterFragmentSet : 3 = 0;
++  uint64_t reserved                         : 52;
+ };
+ 
+ class GenericAccessTracker {
+ public:
+   void accessShared(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
+-  void accessExclusive(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
++  void accessExclusive(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, unsigned kind);
+ 
+   void accessSharedPreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
+-  void accessExclusivePreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
++  void accessExclusivePreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, unsigned kind);
+   void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
+-  void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
++  void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, unsigned kind);
+ 
+ private:
+   /**
+@@ -287,6 +288,15 @@
+   uint64_t isShared               : 1 = 0;
+   uint64_t isSharedPreRaster      : 1 = 0;
+   uint64_t lastWriteFromPreRaster : 1 = 0;
++  uint64_t lastWriteOnly          : 1 = 0;
++
++  // writes may only overlap when both accesses write and neither reads
++  unsigned
++  overlapKind(unsigned kind) {
++    bool overlaps = kind == 2 && lastWriteOnly;
++    lastWriteOnly = kind == 2;
++    return kind == 2 && !overlaps ? 1 : kind;
++  }
+ };
+ 
+ class FenceLocalityCheck {
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -28,7 +28,9 @@
+   public:
+     SingletonConfig() {
+       merge(Config::getUserConfig());
+-      merge(Config::getAppConfig(env::getExePath()));
++      auto exePath = env::getExePath();
++      // a native host names the Windows program it runs
++      merge(Config::getAppConfig(exePath.empty() ? env::getEnvVar("DXMT_APP_PATH") : exePath));
+     };
+ 
+     SingletonConfig(SingletonConfig const&) = delete;             
+@@ -55,6 +57,10 @@
+     /** Outcast: A New Beginning */
+     { R"(\\O2-Win64-Shipping\.exe$)", {{
+       { "d3d11.sampleNaNToZero",   "True" },
++    }} },
++    /** God of War: expects to turn UAV barriers off through NVAPI or AGS (DXVK has the same entry) */
++    { R"(\\GoW\.exe$)", {{
++      { "d3d11.relaxedBarriers",   "True" },
+     }} },
+     /** Shadow of the Tomb Raider */
+     { R"(\\SotTR\.exe$)", {{

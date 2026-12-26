@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -33,6 +34,8 @@
 #include <dxgi1_6.h>
 #undef interface   // the Windows headers' word for struct; here it is a name
 #include "host/process.h"
+#include "host/time.h"
+#include "game.h"
 #include "rt.h"
 
 // ---------------- reading a Win64 call ----------------
@@ -278,6 +281,132 @@ DESCRIPTION_SHIM(T_IDXGIAdapter4_GetDesc3, DXGI_ADAPTER_DESC3, 128, NAME_IN_UTF1
 DESCRIPTION_SHIM(T_IDXGIOutput_GetDesc, DXGI_OUTPUT_DESC, 32, NAME_IN_HOST_WCHARS)
 DESCRIPTION_SHIM(T_IDXGIOutput6_GetDesc1, DXGI_OUTPUT_DESC1, 32, NAME_IN_HOST_WCHARS)
 
+// ---------------- presents ----------------
+// RT_SCREENSHOT=n: every nth frame goes to RT_SCREENSHOT_FILE (default /tmp/d3d11_frame.ppm), as the game drew it.
+// RT_FPS=1: frame rate and worst frame every 5 s.
+
+static void write_frame(FILE *file, const D3D11_TEXTURE2D_DESC *description, const D3D11_MAPPED_SUBRESOURCE *mapped) {
+    int ten_bits = description->Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    int blue_first = description->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                     description->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    fprintf(file, "P6\n%u %u\n255\n", description->Width, description->Height);
+    uint8_t *row = malloc((size_t)description->Width * 3);
+    for (UINT y = 0; y < description->Height; y++) {
+        const uint32_t *pixels = (const uint32_t *)((const uint8_t *)mapped->pData + (size_t)y * mapped->RowPitch);
+        for (UINT x = 0; x < description->Width; x++) {
+            uint32_t pixel = pixels[x];
+            for (int channel = 0; channel < 3; channel++)
+                row[3 * x + (UINT)(blue_first ? 2 - channel : channel)] =
+                    (uint8_t)(ten_bits ? pixel >> (10 * channel + 2) : pixel >> (8 * channel));
+        }
+        fwrite(row, 3, description->Width, file);
+    }
+    free(row);
+}
+
+int rt_take_screenshot_request(char path[1024]);
+
+static void screenshot(IDXGISwapChain *swap_chain, const char *path) {
+    ID3D11Texture2D *frame = NULL;
+    if (FAILED(IDXGISwapChain_GetBuffer(swap_chain, 0, &IID_ID3D11Texture2D, (void **)&frame)))
+        return;
+    D3D11_TEXTURE2D_DESC description;
+    ID3D11Texture2D_GetDesc(frame, &description);
+    ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    ID3D11Texture2D *copy = NULL;
+    ID3D11Texture2D_GetDevice(frame, &device);
+    ID3D11Device_GetImmediateContext(device, &context);
+    D3D11_TEXTURE2D_DESC staging = description;
+    staging.Usage = D3D11_USAGE_STAGING;
+    staging.BindFlags = 0;
+    staging.MiscFlags = 0;
+    staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    int readable = description.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                   description.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                   description.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                   description.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                   description.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    if (!readable) {
+        rt_log("[d3d11] no screenshot of a frame in DXGI format %d\n", (int)description.Format);
+    } else if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &staging, NULL, &copy))) {
+        ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)copy, (ID3D11Resource *)frame);
+        if (SUCCEEDED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)copy, 0, D3D11_MAP_READ, 0, &mapped))) {
+            FILE *file = fopen(path, "wb");
+            if (file) {
+                write_frame(file, &description, &mapped);
+                fclose(file);
+            }
+            ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)copy, 0);
+        }
+        ID3D11Texture2D_Release(copy);
+    }
+    ID3D11DeviceContext_Release(context);
+    ID3D11Device_Release(device);
+    ID3D11Texture2D_Release(frame);
+}
+
+static void log_frame_rate(void) {
+    static uint64_t window_start;
+    static uint64_t last;
+    static uint64_t worst;
+    static unsigned frames;
+    uint64_t now = host_uptime_ns();
+    if (!window_start)
+        window_start = last = now;
+    if (now - last > worst)
+        worst = now - last;
+    last = now;
+    frames++;
+    if (now - window_start >= 5000000000ull) {
+        rt_log("[fps] %.1f fps, worst frame %.1f ms\n", frames * 1e9 / (double)(now - window_start), worst / 1e6);
+        window_start = now;
+        frames = 0;
+        worst = 0;
+    }
+}
+
+static void before_present(IDXGISwapChain *swap_chain, UINT flags) {
+    static long shot_every = -1;
+    static int fps_on;
+    static long presents;
+    if (flags & DXGI_PRESENT_TEST)
+        return;
+    if (shot_every < 0) {
+        const char *setting = getenv("RT_SCREENSHOT");
+        shot_every = setting ? atol(setting) : 0;
+        fps_on = getenv("RT_FPS") != NULL;
+    }
+    if (++presents == 1)
+        rt_log("[d3d11] first frame presented\n");
+    char requested[1024];
+    if (rt_take_screenshot_request(requested))
+        screenshot(swap_chain, requested);
+    if (shot_every > 0 && presents % shot_every == 0) {
+        const char *path = getenv("RT_SCREENSHOT_FILE");
+        screenshot(swap_chain, path ? path : "/tmp/d3d11_frame.ppm");
+    }
+    if (fps_on)
+        log_frame_rate();
+}
+
+static void T_IDXGISwapChain_Present(CPU *c, uint64_t target) {
+    IDXGISwapChain *swap_chain = ARGUMENT(IDXGISwapChain *, 0);
+    before_present(swap_chain, ARGUMENT(UINT, 2));
+    HRESULT result =
+        ((HRESULT (*)(IDXGISwapChain *, UINT, UINT))target)(swap_chain, ARGUMENT(UINT, 1), ARGUMENT(UINT, 2));
+    RETURN(result);
+}
+
+static void T_IDXGISwapChain1_Present1(CPU *c, uint64_t target) {
+    IDXGISwapChain *swap_chain = ARGUMENT(IDXGISwapChain *, 0);
+    before_present(swap_chain, ARGUMENT(UINT, 2));
+    HRESULT result = ((HRESULT (*)(IDXGISwapChain *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *))target)(
+        swap_chain, ARGUMENT(UINT, 1), ARGUMENT(UINT, 2), ARGUMENT(const DXGI_PRESENT_PARAMETERS *, 3));
+    RETURN(result);
+}
+
 // ---------------- DXMT's libraries ----------------
 
 typedef HRESULT (*CreateDeviceFunction)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT,
@@ -338,6 +467,13 @@ static void open_libraries(void) {
         rt_log("[d3d11] no DXMT libraries (make dxmt); Direct3D 11 calls will fail\n");
         return;
     }
+    // DXMT has settings for some games, found by the exe's Windows path.
+    char program[PATH_MAX];
+    snprintf(program, sizeof program, "%s\\%s", rt_game.win_dir, rt_game.exe);
+    for (char *cursor = program; *cursor; cursor++)
+        if (*cursor == '/')
+            *cursor = '\\';
+    setenv("DXMT_APP_PATH", program, 0);
     // In this order: d3d11 needs dxgi and both need winemetal, which the loader finds by name once it is loaded.
     void *winemetal = open_library(folder, "winemetal.dylib");
     void *dxgi = open_library(folder, "dxgi.dylib");
@@ -366,6 +502,7 @@ struct macdrv_win_data {
 };
 
 void *rt_window_metal_layer(uint64_t hwnd);   // window.c
+extern uint64_t rt_last_surface_hwnd;   // vulkan.c: the window the game renders into (controller notices, input scripts)
 
 // The Objective-C runtime, declared here: its own headers define BOOL differently from the Windows headers.
 void objc_msgSend(void);
@@ -395,6 +532,7 @@ void *macdrv_view_create_metal_view(void *view, void *metal_device) {
         return NULL;
     }
     ((void (*)(void *, void *, void *))objc_msgSend)(layer, sel_registerName("setDevice:"), metal_device);
+    rt_last_surface_hwnd = (uint64_t)(uintptr_t)view;
     return view;
 }
 
