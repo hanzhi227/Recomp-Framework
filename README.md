@@ -16,6 +16,19 @@ macOS on Apple Silicon is the supported platform. **Windows, Linux and iOS are e
 can be built as an iOS app, and Recomp Studio runs on Windows and Linux, but the games' runtimes don't run on Windows
 or Linux yet.
 
+## This fork
+
+A fork of [NightSightProductions/Recomp-Framework](https://github.com/NightSightProductions/Recomp-Framework). It adds,
+for any 64-bit Windows game and switched on by the game's own project:
+
+- Direct3D 11 on DXMT: HDR fixes, faster shaders and barriers, and pipelines built before the first draw needs them
+- DLSS drawn by Apple's MetalFX
+- Full screen with Game Mode, and PlayStation controllers for games that use Sony's controller library
+- one save shared with Windows through Steam Cloud (not yet tried with a real library)
+
+Nothing here is tied to one game. A game's settings, addresses and patches are in a project of its own, such as
+[GodOfWar-Recomp](https://github.com/hanzhi227/GodOfWar-Recomp).
+
 ## Games built on it
 
 DOOM, DOOM Eternal, the Wolfenstein games, Resident Evil HD Remaster, Silent Hill 2 and more: see

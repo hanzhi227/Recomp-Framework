@@ -133,14 +133,15 @@ FW_RT_C += listing_cache.c
 endif
 RT_OBJ  = $(patsubst %.c,$(BUILD)/fw/%.o,$(FW_RT_C)) $(patsubst %.m,$(BUILD)/fw/%.o,$(FW_RT_M))
 # Stand-ins a game picks for Windows libraries a Mac doesn't have (runtime/optional/<name>.c): amd_ags, cuda,
-# geforce_experience, msdmo. Off by default: a game that defines these imports itself would link them twice.
+# geforce_experience, msdmo, scepad. Off by default: a game that defines these imports itself would link them twice.
 FW_OPTIONAL ?=
 # D3D11_BACKEND = dxmt: the game's Direct3D 11 and DXGI calls go to DXMT, a Direct3D 11 implementation on Metal
 # (see "Direct3D 11 on DXMT" below). Empty: the game's own d3d11.dll and dxgi.dll, translated or stubbed, as before.
 D3D11_BACKEND ?=
 ifeq ($(D3D11_BACKEND),dxmt)
 # and D3DReflect, through which engines read their compiled shaders' layout (runtime/optional/d3dcompiler_reflect.c)
-FW_OPTIONAL += d3d11_dxmt d3dcompiler_reflect
+# and NVIDIA's NGX for DLSS, which a game asks for with DXMT_NVNGX = 1 (dxmt.mk) and rt_game.ngx_functions
+FW_OPTIONAL += d3d11_dxmt d3dcompiler_reflect ngx_dxmt
 endif
 RT_OBJ += $(patsubst %,$(BUILD)/fw/optional/%.o,$(FW_OPTIONAL))
 HOST_EXTRA = tls.c window.m

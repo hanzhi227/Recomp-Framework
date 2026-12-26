@@ -223,6 +223,10 @@ void host_largest_screen_pixels(int *width, int *height) {
     *height = request.height;
 }
 
+double host_fullscreen_space_top(void) {
+    return 0;   // a covering window lies over the whole desktop here
+}
+
 // ---------------- events ----------------
 
 static HostWindow *window_of_id(SDL_WindowID id) {

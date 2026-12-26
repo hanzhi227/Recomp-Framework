@@ -140,6 +140,27 @@ typedef struct {
     // The executable's TLS callbacks run on each thread the game creates, before its start function, as the Windows
     // loader does it: thread_local objects with constructors need it. 0: they aren't called
     int tls_callbacks;
+    // A borderless window that covers the screen goes into a native fullscreen space of its own, which macOS needs for
+    // Game Mode, and the app has "Toggle Full Screen" (Cmd-Ctrl-F) to show the game in a window and back. The space
+    // ends below a MacBook's camera, and so does the desktop the game sees, in every window mode (RT_DESKTOP sets
+    // another one). 0: the window lies over the whole desktop
+    int borderless_fullscreen_space;
+    // The file auto_cloud_folder's rule covers when that is one save in a folder per account, e.g. "game.sav" for
+    // Saved Games\<auto_cloud_folder>\<account number>\game.sav. Only the account's folder is then shared, only
+    // after the player turns it on (<PREFIX>_STEAM_SAVES=1, in a launch from Steam), and which of two different saves
+    // to use is the player's choice; the other auto_cloud_ fields are not used. NULL: auto_cloud_folder as above
+    const char *auto_cloud_account_save;
+    // A save with only zeros from this offset on looks like a game that hasn't been started: the player is warned
+    // before choosing it over another, and it isn't shared by itself. 0: only a save of nothing but zeros is told apart
+    uint32_t auto_cloud_unstarted_size;
+    // DLSS super resolution, drawn by Apple's MetalFX, for a game on DXMT built with DXMT_NVNGX = 1: the guest address
+    // of the table in which NVIDIA's NGX library, linked into the game, keeps the 13 functions of nvngx.dll it uses
+    // for Direct3D 11 (NVSDK_NGX_D3D11_Init first; runtime/optional/ngx_dxmt.c has their order). 0: the game finds no
+    // NGX and offers no DLSS
+    uint64_t ngx_functions;
+    // Options for DXMT, e.g. "d3d11.relaxedBarriers=True;d3d11.pipelinePrewarm=True" (third_party/dxmt/dxmt.conf has
+    // the list). The same option in $DXMT_CONFIG wins. NULL: DXMT's defaults
+    const char *dxmt_options;
 } RtGame;
 
 extern const RtGame rt_game;

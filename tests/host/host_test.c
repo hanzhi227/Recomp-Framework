@@ -657,6 +657,35 @@ static void test_screen(HostWindow *window) {
 }
 #endif
 
+#if !defined(HOST_SDL3) && !defined(HOST_IOS)
+// covering_in_space on a hidden window: it only goes into its space once it is shown, which the test never does
+static void test_covering_in_space(void) {
+    static Seen seen;
+    double screen_width;
+    double screen_height;
+    host_main_display_points(&screen_width, &screen_height);
+    double top = host_fullscreen_space_top();
+    printf("        a fullscreen space leaves out %.0f points at the top\n", top);
+    expect(top >= 0 && top < screen_height / 10, "a fullscreen space has nearly the whole screen");
+    HostWindowStyle titled = { .titled = 1, .resizable = 1, .minimizable = 1, .covering_in_space = 1 };
+    HostWindowStyle borderless = { 0 };
+    HostWindow *window = host_window_new(200, 220, 640, 480, titled, "host test", &window_events, &seen);
+    host_window_set_style(window, borderless);
+    expect(host_window_place_covering(window, 1600, 1000), "a window is placed covering the screen");
+    int x, y, width, height;
+    host_window_content(window, &x, &y, &width, &height);
+    expect(abs(width * 1000 - height * 1600) <= 1600, "its picture keeps the aspect asked for");
+    int minimized, zoomed, visible;
+    host_window_state(window, &minimized, &zoomed, &visible);
+    expect(!host_window_is_fullscreen(window) && !visible && !zoomed, "hidden, it waits outside its space");
+    host_window_set_style(window, titled);
+    host_window_place(window, 260, 240, 800, 600);
+    host_pump(0);
+    expect(content_is(window, 260, 240, 800, 600), "placed as a window again, it is where it was asked for");
+    host_window_free(window);
+}
+#endif
+
 static void test_windows(void) {
     printf("windows\n");
     static Seen seen;
@@ -705,6 +734,7 @@ static void test_windows(void) {
     test_ui_thread(window);
 #if !defined(HOST_SDL3) && !defined(HOST_IOS)
     test_screen(window);
+    test_covering_in_space();
 #endif
 #ifdef HOST_IOS
     // the test app shows nothing else, so its window may be shown

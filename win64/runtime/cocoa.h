@@ -24,6 +24,8 @@ void cocoa_window_activate(void *w);
 void *cocoa_window_layer(void *w);   // the CAMetalLayer behind the client area
 void cocoa_frame_insets(int titled, int resizable, int *left, int *top, int *right, int *bottom);
 void cocoa_set_virtual_screen(int w, int h);   // emulated primary display mode (0, 0 = native)
+// rt_game.borderless_fullscreen_space: the points at the top of the primary display that the space leaves out; else 0
+double cocoa_fullscreen_space_top(void);
 // host/dialog.h's, once the app is set up (they may come before the first window)
 char *cocoa_choose_folder(const char *message);   // folder picker (malloc'd path or NULL)
 void cocoa_alert(const char *title, const char *text);

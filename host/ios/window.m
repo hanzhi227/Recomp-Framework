@@ -384,6 +384,10 @@ void host_largest_screen_pixels(int *width, int *height) {
     *height = (int)(point_height * pixels_per_point);
 }
 
+double host_fullscreen_space_top(void) {
+    return 0;
+}
+
 // ---------------- windows ----------------
 
 struct HostWindow {

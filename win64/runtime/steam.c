@@ -1539,6 +1539,13 @@ static int steam_connect(void) {
     return connected;
 }
 
+// The account's number as Steam names its save folders (the Steam ID's low 32 bits), or 0 when the game runs offline.
+uint32_t rt_steam_account(void) {
+    if (!app_id || rt_game_env("STEAM_OFFLINE") || !steam_connect())
+        return 0;
+    return (uint32_t)S.GetSteamID(S.user);
+}
+
 // rt_game.steam_require_ownership: before the game starts, the Steam client has to be running, signed in to an
 // account with a licence for the game (bought, or borrowed through Family Sharing; Steam's own offline mode
 // counts, it keeps the licences). Otherwise a message, and 0: the game does not start. <PREFIX>_STEAM_OFFLINE does

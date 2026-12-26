@@ -6,9 +6,11 @@
 // shows), drawing with shaders (see d3d11_test.cpp), and the many methods it doesn't call, whose shims come from
 // the same generator as the ones it does.
 #include <CoreGraphics/CGGeometry.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 // the Windows headers first, as in the bridge: for the structures, and each method's place in its vtable
 #define CINTERFACE
@@ -28,7 +30,18 @@ void rt_log(const char *format, ...) {
     va_end(arguments);
 }
 
-const RtGame rt_game = { .exe = "Test.exe", .win_dir = "C:\\Games\\Test" };
+// where a game's NGX library keeps the functions it calls
+#define NGX_FUNCTIONS 13
+static uint64_t ngx_table[NGX_FUNCTIONS];
+
+const RtGame rt_game = { .exe = "Test.exe", .win_dir = "C:\\Games\\Test",
+                         .dxmt_options = "d3d11.maxTessFactor=8", .ngx_functions = (uint64_t)ngx_table };
+
+// An address the game can call. Here call_export calls it, which takes the function itself.
+uint64_t rt_host_fn(gfn function, const char *name) {
+    (void)name;
+    return (uint64_t)(uintptr_t)function;
+}
 
 int (*rt_unknown_call)(CPU *c, uint64_t target);
 uint64_t rt_last_surface_hwnd;
@@ -220,10 +233,11 @@ static void test_device(void) {
     check("QueryInterface for an interface that doesn't exist fails", (int32_t)result < 0);
 }
 
-static ID3D11Texture2D *make_texture(DXGI_FORMAT format, D3D11_USAGE usage, UINT bind, UINT cpu_access) {
+static ID3D11Texture2D *make_sized_texture(int width, int height, DXGI_FORMAT format, D3D11_USAGE usage, UINT bind,
+                                           UINT cpu_access) {
     D3D11_TEXTURE2D_DESC description = { 0 };
-    description.Width = 64;
-    description.Height = 64;
+    description.Width = (UINT)width;
+    description.Height = (UINT)height;
     description.MipLevels = 1;
     description.ArraySize = 1;
     description.Format = format;
@@ -237,6 +251,10 @@ static ID3D11Texture2D *make_texture(DXGI_FORMAT format, D3D11_USAGE usage, UINT
     if ((uint32_t)result != 0)
         return NULL;
     return texture;
+}
+
+static ID3D11Texture2D *make_texture(DXGI_FORMAT format, D3D11_USAGE usage, UINT bind, UINT cpu_access) {
+    return make_sized_texture(64, 64, format, usage, bind, cpu_access);
 }
 
 static void test_clear_and_read_back(void) {
@@ -523,12 +541,356 @@ static void test_dxgi(void) {
     call_method(factory, METHOD(IDXGIFactory1, Release), 1, P(factory));
 }
 
+// ---------------- DLSS super resolution on MetalFX (win64/runtime/optional/ngx_dxmt.c) ----------------
+// A game's NGX library calls the functions in its table. This draws what a game would: a picture at a lower
+// resolution that moves and whose samples shift a little each frame (jitter), with motion vectors, and compares
+// the upscaled picture with the same picture drawn at the full resolution.
+
+// The table's order, and the methods' places in the parameters object's vtable.
+enum { NGX_INIT_EXT = 1, NGX_SHUTDOWN = 3, NGX_CREATE_FEATURE = 7, NGX_EVALUATE_FEATURE, NGX_RELEASE_FEATURE,
+       NGX_ALLOCATE_PARAMETERS, NGX_GET_CAPABILITY_PARAMETERS, NGX_DESTROY_PARAMETERS };
+enum { SET_POINTER = 0, SET_RESOURCE = 2, SET_INT, SET_UINT, SET_DOUBLE, SET_FLOAT, SET_ULL,
+       GET_POINTER, GET_RESOURCE = 10, GET_INT, GET_UINT, GET_DOUBLE, GET_FLOAT, GET_ULL };
+#define SLOT(method) ((size_t)(method) * 8)
+#define NGX_SUCCESS 1u
+#define NGX_NOT_SUPPORTED 0xBAD00001u
+#define NGX_SUPER_SAMPLING 1u
+// HDR colour, motion vectors in render resolution, reversed depth, automatic exposure
+#define DLSS_CREATE_FLAGS (1 | 2 | 8 | 0x40)
+
+#define NGX_CALL(function, ...) ((uint32_t)call_export((gfn)PTR(ngx_table[function]), __VA_ARGS__))
+
+static void set_int(void *parameters, const char *name, int value) {
+    call_method(parameters, SLOT(SET_INT), 3, P(parameters), P(name), (uint64_t)(uint32_t)value);
+}
+
+static void set_float(void *parameters, const char *name, float value) {
+    cpu.xmm[2].f[0] = value;
+    call_method(parameters, SLOT(SET_FLOAT), 3, P(parameters), P(name), (uint64_t)0xdeadbeef /* not where it is */);
+}
+
+static void set_resource(void *parameters, const char *name, ID3D11Texture2D *texture) {
+    call_method(parameters, SLOT(SET_RESOURCE), 3, P(parameters), P(name), P(texture));
+}
+
+static unsigned get_uint(void *parameters, const char *name) {
+    unsigned value = 0xAAAAAAAA;
+    call_method(parameters, SLOT(GET_UINT), 3, P(parameters), P(name), P(&value));
+    return value;
+}
+
+static void test_ngx_parameters(void *parameters) {
+    int available = 0;
+    int needs_driver = -1;
+    call_method(parameters, SLOT(GET_INT), 3, P(parameters), P("SuperSampling.Available"), P(&available));
+    call_method(parameters, SLOT(GET_INT), 3, P(parameters), P("SuperSampling.NeedsUpdatedDriver"), P(&needs_driver));
+    check("NGX says DLSS is available, with no driver update", available == 1 && needs_driver == 0);
+
+    float a_float = 0;
+    double a_double = 0;
+    uint64_t an_integer = 0;
+    ID3D11Texture2D *a_resource = NULL;
+    set_float(parameters, "Test.Float", 1.25f);
+    call_method(parameters, SLOT(GET_FLOAT), 3, P(parameters), P("Test.Float"), P(&a_float));
+    cpu.xmm[2].d[0] = -2.5;
+    call_method(parameters, SLOT(SET_DOUBLE), 3, P(parameters), P("Test.Double"), (uint64_t)0);
+    call_method(parameters, SLOT(GET_DOUBLE), 3, P(parameters), P("Test.Double"), P(&a_double));
+    call_method(parameters, SLOT(SET_ULL), 3, P(parameters), P("Test.Integer"), (uint64_t)0x123456789ABCull);
+    call_method(parameters, SLOT(GET_ULL), 3, P(parameters), P("Test.Integer"), P(&an_integer));
+    set_resource(parameters, "Test.Resource", (ID3D11Texture2D *)&a_float);
+    call_method(parameters, SLOT(GET_RESOURCE), 3, P(parameters), P("Test.Resource"), P(&a_resource));
+    check("NGX parameters of each type come back as they were set",
+          a_float == 1.25f && a_double == -2.5 && an_integer == 0x123456789ABCull &&
+              a_resource == (ID3D11Texture2D *)&a_float);
+}
+
+static void test_dlss_sizes(void *parameters) {
+    // the value of PerfQualityValue and the size to render at for a 3024x1890 picture
+    static const struct {
+        const char *name;
+        int quality;
+        unsigned width, height;
+    } modes[] = {
+        { "ultra performance", 3, 1008, 630 }, { "performance", 0, 1512, 945 }, { "balanced", 1, 1754, 1097 },
+        { "quality", 2, 2016, 1260 },          { "ultra quality", 4, 2327, 1454 },
+    };
+    void *callback = NULL;
+    call_method(parameters, SLOT(GET_POINTER), 3, P(parameters), P("DLSSOptimalSettingsCallback"), P(&callback));
+    for (size_t k = 0; k < sizeof modes / sizeof modes[0]; k++) {
+        set_int(parameters, "Width", 3024);
+        set_int(parameters, "Height", 1890);
+        set_int(parameters, "PerfQualityValue", modes[k].quality);
+        // the game calls the address itself: a pointer to it stands in for a vtable
+        void **callback_table = &callback;
+        uint32_t answer = (uint32_t)call_method(&callback_table, 0, 1, P(parameters));
+        unsigned width = get_uint(parameters, "OutWidth");
+        unsigned height = get_uint(parameters, "OutHeight");
+        printf("       %s renders at %ux%u\n", modes[k].name, width, height);
+        check("the size DLSS asks for in this mode",
+              answer == NGX_SUCCESS && width == modes[k].width && height == modes[k].height);
+    }
+}
+
+#define FULL_WIDTH 640
+#define FULL_HEIGHT 400
+// per frame, in pixels of the render resolution
+#define SPEED_X 1.3f
+#define SPEED_Y -0.6f
+
+// The picture, by place in full-resolution pixels: a fine weave of lines in two directions, a bright (HDR) block at
+// the upper left and a dark one at the right, so that it is a different picture when mirrored or shifted.
+static float picture(float x, float y) {
+    if (x > 90 && x < 210 && y > 70 && y < 130)
+        return 6.0f;
+    if (x > 430 && x < 500 && y > 90 && y < 300)
+        return 0.05f;
+    return 0.5f + 0.2f * sinf(0.9f * x + 0.6f * y) + 0.2f * sinf(0.7f * x - 0.8f * y);
+}
+
+typedef struct {
+    int render_width, render_height;
+    int frames;
+    float jitter_sign, motion_sign;   // 1 as the game gives them, -1 to see that the direction matters
+    int masked;   // the mask that says not to use earlier frames, set everywhere
+} UpscaleSettings;
+
+static float halton(int index, int base) {
+    float fraction = 1;
+    float value = 0;
+    for (; index; index /= base) {
+        fraction /= (float)base;
+        value += fraction * (float)(index % base);
+    }
+    return value;
+}
+
+static void upload(ID3D11Texture2D *texture, const void *pixels, size_t row_bytes) {
+    call_method(context, METHOD(ID3D11DeviceContext, UpdateSubresource), 7, P(context), P(texture), (uint64_t)0,
+                P(NULL), P(pixels), (uint64_t)row_bytes, (uint64_t)0);
+}
+
+static void release_texture(ID3D11Texture2D *texture) {
+    if (texture)
+        call_method(texture, METHOD(ID3D11Texture2D, Release), 1, P(texture));
+}
+
+// Draws the frames through a feature of its own and reads the last one's red channel into `result`.
+static int upscale(void *parameters, const UpscaleSettings *settings, float *result) {
+    int width = settings->render_width;
+    int height = settings->render_height;
+    size_t pixels = (size_t)(width * height);
+    float scale_x = (float)FULL_WIDTH / (float)width;
+    float scale_y = (float)FULL_HEIGHT / (float)height;
+    UINT readable = D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D *color = make_sized_texture(width, height, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_USAGE_DEFAULT,
+                                                readable, 0);
+    ID3D11Texture2D *depth = make_sized_texture(width, height, DXGI_FORMAT_R32_FLOAT, D3D11_USAGE_DEFAULT, readable, 0);
+    ID3D11Texture2D *motion = make_sized_texture(width, height, DXGI_FORMAT_R32G32_FLOAT, D3D11_USAGE_DEFAULT,
+                                                 readable, 0);
+    ID3D11Texture2D *mask = make_sized_texture(width, height, DXGI_FORMAT_R8_UNORM, D3D11_USAGE_DEFAULT, readable, 0);
+    ID3D11Texture2D *output = make_sized_texture(FULL_WIDTH, FULL_HEIGHT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                 D3D11_USAGE_DEFAULT, readable | D3D11_BIND_UNORDERED_ACCESS, 0);
+    ID3D11Texture2D *copy = make_sized_texture(FULL_WIDTH, FULL_HEIGHT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                               D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ);
+    float *data = malloc(pixels * 4 * sizeof *data);
+    void *feature = NULL;
+    int right = color && depth && motion && mask && output && copy;
+
+    for (size_t k = 0; k < pixels; k++)
+        data[k] = 0.5f;
+    upload(depth, data, (size_t)width * sizeof *data);
+    memset(data, 0xFF, pixels);
+    upload(mask, data, (size_t)width);
+    // The game's motion vectors are where the point moved since the last frame, from -1 to 1 over the picture with
+    // y up; the scales turn that into pixels from the new place to the old one, with y down.
+    for (size_t k = 0; k < pixels; k++) {
+        data[2 * k] = settings->motion_sign * 2 * SPEED_X / (float)width;
+        data[2 * k + 1] = settings->motion_sign * -2 * SPEED_Y / (float)height;
+    }
+    upload(motion, data, (size_t)width * 2 * sizeof *data);
+
+    set_int(parameters, "Width", width);
+    set_int(parameters, "Height", height);
+    set_int(parameters, "OutWidth", FULL_WIDTH);
+    set_int(parameters, "OutHeight", FULL_HEIGHT);
+    set_int(parameters, "DLSS.Feature.Create.Flags", DLSS_CREATE_FLAGS);
+    right = right && NGX_CALL(NGX_CREATE_FEATURE, 4, P(context), (uint64_t)NGX_SUPER_SAMPLING, P(parameters),
+                              P(&feature)) == NGX_SUCCESS && feature;
+
+    set_resource(parameters, "Color", color);
+    set_resource(parameters, "Output", output);
+    set_resource(parameters, "Depth", depth);
+    set_resource(parameters, "MotionVectors", motion);
+    set_resource(parameters, "ExposureTexture", NULL);
+    set_resource(parameters, "DLSS.Input.Bias.Current.Color.Mask", settings->masked ? mask : NULL);
+    set_int(parameters, "Reset", 0);
+    set_float(parameters, "MV.Scale.X", -0.5f * (float)width);
+    set_float(parameters, "MV.Scale.Y", 0.5f * (float)height);
+    set_float(parameters, "DLSS.Pre.Exposure", 1);
+    set_int(parameters, "DLSS.Render.Subrect.Dimensions.Width", width);
+    set_int(parameters, "DLSS.Render.Subrect.Dimensions.Height", height);
+    for (int frame = 0; right && frame < settings->frames; frame++) {
+        // the picture ends where picture() describes it, in the last frame
+        float moved_x = SPEED_X * (float)(frame - settings->frames + 1);
+        float moved_y = SPEED_Y * (float)(frame - settings->frames + 1);
+        // jitter moves what is drawn to the right and down, in pixels of the render resolution
+        float jitter_x = halton(frame % 32 + 1, 2) - 0.5f;
+        float jitter_y = halton(frame % 32 + 1, 3) - 0.5f;
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++) {
+                float value = picture(((float)x + 0.5f - jitter_x - moved_x) * scale_x,
+                                      ((float)y + 0.5f - jitter_y - moved_y) * scale_y);
+                float *pixel = data + 4 * (size_t)(y * width + x);
+                pixel[0] = pixel[1] = pixel[2] = value;
+                pixel[3] = 1;
+            }
+        upload(color, data, (size_t)width * 4 * sizeof *data);
+        set_float(parameters, "Jitter.Offset.X", settings->jitter_sign * jitter_x);
+        set_float(parameters, "Jitter.Offset.Y", settings->jitter_sign * jitter_y);
+        right = NGX_CALL(NGX_EVALUATE_FEATURE, 4, P(context), P(feature), P(parameters), P(NULL)) == NGX_SUCCESS;
+    }
+    if (right) {
+        D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
+        call_method(context, METHOD(ID3D11DeviceContext, CopyResource), 3, P(context), P(copy), P(output));
+        call_method(context, METHOD(ID3D11DeviceContext, Map), 6, P(context), P(copy), (uint64_t)0,
+                    (uint64_t)D3D11_MAP_READ, (uint64_t)0, P(&mapped));
+        right = mapped.pData != NULL;
+        for (int y = 0; right && y < FULL_HEIGHT; y++)
+            for (int x = 0; x < FULL_WIDTH; x++)
+                result[y * FULL_WIDTH + x] =
+                    *((const __fp16 *)((char *)mapped.pData + y * (int)mapped.RowPitch) + 4 * x);
+        if (right)
+            call_method(context, METHOD(ID3D11DeviceContext, Unmap), 3, P(context), P(copy), (uint64_t)0);
+    }
+    if (feature)
+        right = NGX_CALL(NGX_RELEASE_FEATURE, 1, P(feature)) == NGX_SUCCESS && right;
+    free(data);
+    ID3D11Texture2D *textures[] = { color, depth, motion, mask, output, copy };
+    for (size_t k = 0; k < sizeof textures / sizeof textures[0]; k++)
+        release_texture(textures[k]);
+    return right;
+}
+
+// How far `result` is from the picture, on average, when the picture is moved by (shift_x, shift_y) pixels and
+// mirrored. Only the inside counts: along the edges there were no earlier frames to use.
+static double difference(const float *result, float shift_x, float shift_y, int mirror_x, int mirror_y) {
+    double sum = 0;
+    int count = 0;
+    for (int y = 40; y < FULL_HEIGHT - 40; y++)
+        for (int x = 40; x < FULL_WIDTH - 40; x++) {
+            float from_x = (float)(mirror_x ? FULL_WIDTH - 1 - x : x) + 0.5f - shift_x;
+            float from_y = (float)(mirror_y ? FULL_HEIGHT - 1 - y : y) + 0.5f - shift_y;
+            sum += fabs((double)(result[y * FULL_WIDTH + x] - picture(from_x, from_y)));
+            count++;
+        }
+    return sum / count;
+}
+
+static float result[FULL_WIDTH * FULL_HEIGHT];
+
+static double upscaled_difference(void *parameters, const char *what, const UpscaleSettings *settings) {
+    if (!upscale(parameters, settings, result)) {
+        check(what, 0);
+        return INFINITY;
+    }
+    double error = difference(result, 0, 0, 0, 0);
+    printf("       %s: %.4f from the full-resolution picture on average\n", what, error);
+    return error;
+}
+
+static void test_dlss_picture(void *parameters) {
+    UpscaleSettings settings = { .render_width = FULL_WIDTH / 2, .render_height = FULL_HEIGHT / 2, .frames = 48,
+                                 .jitter_sign = 1, .motion_sign = 1 };
+    double right = upscaled_difference(parameters, "performance mode", &settings);
+    check("DLSS draws the picture at the full resolution", right < 0.06);
+
+    double nearest_shifted = INFINITY;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            if (x || y)
+                nearest_shifted = fmin(nearest_shifted, difference(result, 0.5f * (float)x, 0.5f * (float)y, 0, 0));
+    double nearest_mirrored = fmin(difference(result, 0, 0, 1, 1),
+                                   fmin(difference(result, 0, 0, 1, 0), difference(result, 0, 0, 0, 1)));
+    printf("       nearest when shifted by half a pixel: %.4f, when mirrored: %.4f\n", nearest_shifted,
+           nearest_mirrored);
+    check("without a shift of half a pixel in any direction", right < nearest_shifted);
+    check("the right way up", right < 0.2 * nearest_mirrored);
+    float bright = result[100 * FULL_WIDTH + 150];
+    printf("       the block of brightness 6: %.3f\n", bright);
+    check("and with its HDR brightness", fabsf(bright - 6.0f) < 0.1f);
+
+    settings.jitter_sign = -1;
+    double wrong_jitter = upscaled_difference(parameters, "jitter the other way", &settings);
+    settings.jitter_sign = 1;
+    settings.motion_sign = -1;
+    double wrong_motion = upscaled_difference(parameters, "motion the other way", &settings);
+    settings.motion_sign = 1;
+    check("jitter and motion vectors count in the direction the game gives them",
+          right < 0.7 * wrong_jitter && right < 0.7 * wrong_motion);
+
+    // DXMT may give a new feature the scaler of an earlier one: here the last, whose wrong frames would show
+    settings.frames = 1;
+    double first_frame = upscaled_difference(parameters, "the first frame of a new feature", &settings);
+    settings.frames = 48;
+    check("a new feature doesn't use an earlier one's frames", first_frame < 1.5 * right);
+
+    settings.masked = 1;
+    double masked = upscaled_difference(parameters, "earlier frames masked out", &settings);
+    settings.masked = 0;
+    check("the game's mask reaches the scaler", masked > 1.1 * right);
+
+    settings.render_width = FULL_WIDTH * 2 / 3;
+    settings.render_height = FULL_HEIGHT * 2 / 3;
+    check("quality mode, a feature of another size, is nearer",
+          upscaled_difference(parameters, "quality mode", &settings) < right);
+    settings.render_width = FULL_WIDTH / 3 + 1;
+    settings.render_height = FULL_HEIGHT / 3 + 1;
+    check("ultra performance mode draws too",
+          upscaled_difference(parameters, "ultra performance mode", &settings) < wrong_jitter);
+
+    void *feature = NULL;
+    NGX_CALL(NGX_CREATE_FEATURE, 4, P(context), (uint64_t)NGX_SUPER_SAMPLING, P(parameters), P(&feature));
+    set_resource(parameters, "Color", NULL);
+    check("a feature without a picture to upscale fails",
+          feature && NGX_CALL(NGX_EVALUATE_FEATURE, 4, P(context), P(feature), P(parameters), P(NULL)) != NGX_SUCCESS);
+    if (feature)
+        NGX_CALL(NGX_RELEASE_FEATURE, 1, P(feature));
+}
+
+static void test_dlss(void) {
+    int filled = 1;
+    for (int k = 0; k < NGX_FUNCTIONS; k++)
+        filled = filled && ngx_table[k];
+    check("the game's table of NGX functions is filled", filled);
+    if (!filled)
+        return;
+    uint32_t initialized = NGX_CALL(NGX_INIT_EXT, 5, (uint64_t)1, P(u"C:\\Data"), P(device), (uint64_t)0x14, P(NULL));
+    if (initialized == NGX_NOT_SUPPORTED) {
+        printf("       this Mac has no MetalFX temporal scaler: DLSS isn't offered, and not tested\n");
+        return;
+    }
+    check("NGX starts", initialized == NGX_SUCCESS);
+    void *parameters = NULL;
+    check("and hands out its parameters",
+          NGX_CALL(NGX_GET_CAPABILITY_PARAMETERS, 1, P(&parameters)) == NGX_SUCCESS && parameters);
+    if (!parameters)
+        return;
+    test_ngx_parameters(parameters);
+    test_dlss_sizes(parameters);
+    test_dlss_picture(parameters);
+    check("NGX destroys its parameters", NGX_CALL(NGX_DESTROY_PARAMETERS, 1, P(parameters)) == NGX_SUCCESS);
+}
+
 int main(void) {
+    setenv("DXMT_CONFIG", "d3d11.maxTessFactor=16", 1);
     test_device();
+    check("the game's DXMT options come before the user's",
+          !strcmp(getenv("DXMT_CONFIG"), "d3d11.maxTessFactor=8;d3d11.maxTessFactor=16"));
     if (device && context) {
         test_clear_and_read_back();
         test_float_argument();
         test_swap_chain();
+        test_dlss();
     }
     test_dxgi();
     if (context)

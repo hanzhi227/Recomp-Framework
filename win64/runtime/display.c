@@ -37,7 +37,7 @@ typedef struct {
     uint32_t hz;
     uint32_t native_w;
     uint32_t native_h;
-    uint32_t desktop_w;   // native unless RT_DESKTOP
+    uint32_t desktop_w;   // native unless RT_DESKTOP or rt_game.borderless_fullscreen_space
     uint32_t desktop_h;
     Mode *modes;
     int mode_count;
@@ -94,6 +94,29 @@ static void add_mode(Disp *display, uint32_t w, uint32_t h, uint32_t hz) {
             return;
     display->modes = realloc(display->modes, sizeof(Mode) * (display->mode_count + 1));
     display->modes[display->mode_count++] = (Mode){ w, h, hz };
+}
+// RT_DESKTOP=WxH: the primary display's desktop is emulated at W x H from the start, so a game in borderless
+// fullscreen renders at W x H and macOS scales the result to the real screen. Returns 0 when it isn't set.
+static int desktop_from_env(uint32_t *w, uint32_t *h) {
+    unsigned env_w = 0;
+    unsigned env_h = 0;
+    const char *env = getenv("RT_DESKTOP");
+    if (!env || sscanf(env, "%ux%u", &env_w, &env_h) != 2 || env_w < 640 || env_h < 480)
+        return 0;
+    *w = env_w;
+    *h = env_h;
+    return 1;
+}
+// rt_game.borderless_fullscreen_space: the desktop is the part of the screen a fullscreen space has, so a borderless
+// game fills the space pixel for pixel. Returns 0 when that is the whole screen (no camera), or the game doesn't ask.
+static int desktop_from_space(const HostDisplay *host, uint32_t *w, uint32_t *h) {
+    double top = cocoa_fullscreen_space_top();
+    if (top <= 0 || !host->current.point_height)
+        return 0;
+    double pixels_per_point = (double)host->current.pixel_height / host->current.point_height;
+    *w = host->current.pixel_width;
+    *h = host->current.pixel_height - (uint32_t)lround(top * pixels_per_point);
+    return 1;
 }
 static void disp_init(void) {
     HostDisplay hosts[MAX_DISPLAYS];
@@ -160,18 +183,16 @@ static void disp_init(void) {
         display->desktop_h = display->h;
         display->native_h = display->h;
         add_mode(display, display->w, display->h, display->hz);
-        // RT_DESKTOP=WxH: the primary display's desktop is emulated at W x H from the start, so a game in
-        // borderless fullscreen renders at W x H and macOS scales the result to the real screen
-        unsigned env_w = 0;
-        unsigned env_h = 0;
-        const char *env = getenv("RT_DESKTOP");
-        if (!display_count && env && sscanf(env, "%ux%u", &env_w, &env_h) == 2 && env_w >= 640 && env_h >= 480 &&
-            (env_w != display->w || env_h != display->h)) {
-            display->w = env_w;
-            display->h = env_h;
-            display->desktop_w = env_w;
-            display->desktop_h = env_h;
-            add_mode(display, env_w, env_h, display->hz);
+        uint32_t desktop_w = display->w;
+        uint32_t desktop_h = display->h;
+        if (!display_count && !desktop_from_env(&desktop_w, &desktop_h))
+            desktop_from_space(host, &desktop_w, &desktop_h);
+        if (desktop_w != display->w || desktop_h != display->h) {
+            display->w = desktop_w;
+            display->h = desktop_h;
+            display->desktop_w = desktop_w;
+            display->desktop_h = desktop_h;
+            add_mode(display, desktop_w, desktop_h, display->hz);
         }
         qsort(display->modes, display->mode_count, sizeof(Mode), mode_cmp);
         rt_log("[display] DISPLAY%d: %ux%u @ %u Hz at (%d,%d)%s, %d modes\n", display_count + 1, display->w, display->h,
@@ -184,8 +205,8 @@ static void disp_init(void) {
     }
     if (display_count &&
         (displays[0].desktop_w != displays[0].native_w || displays[0].desktop_h != displays[0].native_h)) {
-        rt_log("[display] RT_DESKTOP: desktop %ux%u, scaled to the %ux%u screen\n", displays[0].desktop_w,
-               displays[0].desktop_h, displays[0].native_w, displays[0].native_h);
+        rt_log("[display] desktop %ux%u, scaled to the %ux%u screen\n", displays[0].desktop_w, displays[0].desktop_h,
+               displays[0].native_w, displays[0].native_h);
         cocoa_set_virtual_screen((int)displays[0].desktop_w, (int)displays[0].desktop_h);
     }
 }

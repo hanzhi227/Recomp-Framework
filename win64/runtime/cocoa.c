@@ -78,11 +78,13 @@ int cocoa_active(void) {
 // ---------------- coordinates ----------------
 // Guest pixels -> screen points: point = offset + pixel * scale (top-left origin). Natively scale is
 // 1 / pixels_per_point. After ChangeDisplaySettings(W x H) the primary screen is emulated at W x H: scale fits that
-// mode onto the real screen keeping its aspect ratio, and the offset centres it (black bars fill the rest).
+// mode onto the real screen keeping its aspect ratio, and the offset centres it (black bars fill the rest). With
+// rt_game.borderless_fullscreen_space the real screen is the part of it a fullscreen space has.
 
 // the emulated mode of the primary display (0: native)
 static int emulated_width;
 static int emulated_height;
+static double space_top;   // cocoa_fullscreen_space_top; set once, when the app starts
 
 // the primary display's size in points (any thread)
 static double primary_width(void) {
@@ -107,13 +109,13 @@ void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *of
         return;
     }
     double screen_width = primary_width();
-    double screen_height = primary_height();
+    double screen_height = primary_height() - space_top;
     double scale_across = screen_width / emulated_width;
     double scale_down = screen_height / emulated_height;
     double scale = scale_across < scale_down ? scale_across : scale_down;
     *points_per_pixel = scale;
     *offset_x = (screen_width - emulated_width * scale) / 2;
-    *offset_y = (screen_height - emulated_height * scale) / 2;
+    *offset_y = space_top + (screen_height - emulated_height * scale) / 2;
 }
 
 // ---------------- app ----------------
@@ -130,7 +132,7 @@ static void app_activated(int active) {
     }
 }
 
-static const HostApp app_setup = { .activated = app_activated };
+static HostApp app_setup = { .activated = app_activated };
 
 static void start_app(void *unused) {   // main thread
     (void)unused;
@@ -138,7 +140,10 @@ static void start_app(void *unused) {   // main thread
     if (started)
         return;
     started = 1;
+    app_setup.fullscreen_menu_item = rt_game.borderless_fullscreen_space;
     host_app_start(&app_setup);
+    if (rt_game.borderless_fullscreen_space)
+        space_top = host_fullscreen_space_top();
     host_cursor_keep(rt_game.win32_cursors);   // other games keep AppKit's default cursor handling
     gamepad_start();   // controllers are known before the game first asks
     know_scale();
@@ -146,6 +151,13 @@ static void start_app(void *unused) {   // main thread
 
 static void app_init(void) {
     host_run_on_ui_thread(start_app, NULL);
+}
+
+double cocoa_fullscreen_space_top(void) {
+    if (!rt_game.borderless_fullscreen_space)
+        return 0;
+    app_init();
+    return space_top;
 }
 
 // ---------------- windows ----------------
@@ -436,7 +448,10 @@ void *cocoa_window_new(uint64_t hwnd, int x, int y, int width, int height, int t
         .y = y,
         .width = width,
         .height = height,
-        .style = { .titled = titled, .resizable = resizable, .minimizable = minimizable },
+        .style = { .titled = titled,
+                   .resizable = resizable,
+                   .minimizable = minimizable,
+                   .covering_in_space = rt_game.borderless_fullscreen_space },
         .title = title,
     };
     host_run_on_ui_thread(new_window_work, &request);

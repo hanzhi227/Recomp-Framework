@@ -3,8 +3,10 @@ DXMT: write-only dispatches need no barrier between them when a game says so
 d3d11.relaxedBarriers, as in DXVK, leaves out the barrier between two writes of a UAV when both shaders only
 write it. God of War fills a volume with 384 dispatches, each its own block, and turns the barriers off through the
 graphics driver's extensions (NVAPI, AGS), which are not there: 81.8 -> 93.6 fps at the axe scene on an M5 Pro.
-The game list matches the Windows path in DXMT_APP_PATH, which a native host sets.
+DXMT's own list of games matches the Windows path in DXMT_APP_PATH, which a native host sets.
 
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 7b29f1e..344c49f 100644
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
 @@ -17,6 +17,7 @@
@@ -15,7 +17,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
  #include "Metal.hpp"
  #include "dxmt_command_queue.hpp"
  #include "dxmt_deptrack.hpp"
-@@ -40,6 +41,9 @@
+@@ -40,6 +41,9 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
      tile_barrier_cmd(device, lib, *this),
      timestamp_state_(device),
      queue_(queue) {
@@ -25,9 +27,11 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
    dummy_sampler_info_.support_argument_buffers = true;
    dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
    dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index eabe872..db64120 100644
 --- a/src/dxmt/dxmt_context.hpp
 +++ b/src/dxmt/dxmt_context.hpp
-@@ -46,7 +46,8 @@
+@@ -46,7 +46,8 @@ constexpr size_t kCommandChunkGPUHeapSize = 0x400000;
  constexpr size_t kEncodingContextCPUHeapSize = 0x100000;
  constexpr size_t kEncodingContextCPUHeapLifetime = 600;
  
@@ -37,7 +41,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
  
  inline std::size_t
  align_forward_adjustment(const void *const ptr, const std::size_t &alignment) noexcept {
-@@ -820,7 +821,7 @@
+@@ -820,7 +821,7 @@ public:
  
    void
    setIntrapassBarrierControl(uint64_t control_bits) {
@@ -46,7 +50,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
    }
  
    ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
-@@ -924,6 +925,7 @@
+@@ -924,6 +925,7 @@ private:
    WMT::Reference<WMT::Event> barrier_event_;
    uint64_t barrier_index_ = 0;
  
@@ -54,20 +58,20 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
    uint64_t intrapass_barrier_control_bits_ = 0;
  
    CommandQueue& queue_;
-@@ -973,6 +975,12 @@
-   entry.buffer = {};
-   entry.texture = std::move(texture);
+@@ -975,6 +977,12 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
    entry.viewId = viewId;
-+}
-+
+ }
+ 
 +// index of the kBarrierType bit for a write after a write
 +constexpr unsigned
 +uavBarrierKind(int flags) {
 +  return !(flags & ResourceAccess::UAV) ? 0 : (flags & ResourceAccess::Read) ? 1 : 2;
- }
- 
++}
++
  template <PipelineStage stage>
-@@ -983,7 +991,7 @@
+ inline void
+ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
+@@ -983,7 +991,7 @@ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
    EncoderBarrierState &barrier_state = current_encoder->barrier_state;
    if (flags & ResourceAccess::Write)
      tracker.accessExclusivePreRaster(
@@ -76,7 +80,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
      );
    else
      tracker.accessSharedPreRaster(id, current_encoder->fence_wait_vertex, barrier_state);
-@@ -996,7 +1004,7 @@
+@@ -996,7 +1004,7 @@ ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tra
    EncoderBarrierState &barrier_state = current_encoder->barrier_state;
    if (flags & ResourceAccess::Write)
      tracker.accessExclusive(
@@ -85,7 +89,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
      );
    else
      tracker.accessShared(currentEncoderId(), current_encoder->fence_wait, barrier_state);
-@@ -1009,7 +1017,7 @@
+@@ -1009,7 +1017,7 @@ ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &track
    EncoderBarrierState &barrier_state = current_encoder->barrier_state;
    if (flags & ResourceAccess::Write)
      tracker.accessExclusiveFragment(
@@ -94,9 +98,11 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
      );
    else
      tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
+diff --git a/src/dxmt/dxmt_deptrack.cpp b/src/dxmt/dxmt_deptrack.cpp
+index 2947f3e..a71b844 100644
 --- a/src/dxmt/dxmt_deptrack.cpp
 +++ b/src/dxmt/dxmt_deptrack.cpp
-@@ -23,11 +23,13 @@
+@@ -23,11 +23,13 @@ GenericAccessTracker::accessShared(EncoderId id, FenceSet &wait_fences, EncoderB
  
  void
  GenericAccessTracker::accessExclusive(
@@ -112,7 +118,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
      return;
    }
    if (shared_.isLastAccess(id)) {
-@@ -80,8 +82,9 @@
+@@ -80,8 +82,9 @@ GenericAccessTracker::accessSharedPreRaster(EncoderId id, FenceSet &wait_fences,
  
  void
  GenericAccessTracker::accessExclusivePreRaster(
@@ -123,7 +129,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
    auto last_exclusive = exclusive_;
    exclusive_ = id;
  
-@@ -90,9 +93,9 @@
+@@ -90,9 +93,9 @@ GenericAccessTracker::accessExclusivePreRaster(
      lastWriteFromPreRaster = 1;
      if (!isShared && !isSharedPreRaster) {
        if (last)
@@ -135,7 +141,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
        return;
      }
      if (isSharedPreRaster) {
-@@ -107,7 +110,7 @@
+@@ -107,7 +110,7 @@ GenericAccessTracker::accessExclusivePreRaster(
    }
    if (last_exclusive == id) {
      if (!isShared && !isSharedPreRaster) {
@@ -144,7 +150,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
      }
      if (isSharedPreRaster) {
        isSharedPreRaster = 0;
-@@ -177,8 +180,9 @@
+@@ -177,8 +180,9 @@ GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences,
  
  void
  GenericAccessTracker::accessExclusiveFragment(
@@ -155,7 +161,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
    auto last_exclusive = exclusive_;
    exclusive_ = id;
    if (last_exclusive == id) {
-@@ -186,9 +190,9 @@
+@@ -186,9 +190,9 @@ GenericAccessTracker::accessExclusiveFragment(
      lastWriteFromPreRaster = 0;
      if (!isShared && !isSharedPreRaster) {
        if (last)
@@ -167,7 +173,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
        return;
      }
      if (isSharedPreRaster) {
-@@ -204,7 +208,7 @@
+@@ -204,7 +208,7 @@ GenericAccessTracker::accessExclusiveFragment(
    lastWriteFromPreRaster = 0;
    if (last_exclusive == id - 1) {
      if (!isShared && !isSharedPreRaster) {
@@ -176,9 +182,11 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
        return;
      }
      if (isSharedPreRaster) {
+diff --git a/src/dxmt/dxmt_deptrack.hpp b/src/dxmt/dxmt_deptrack.hpp
+index de3e0b1..b5b21dc 100644
 --- a/src/dxmt/dxmt_deptrack.hpp
 +++ b/src/dxmt/dxmt_deptrack.hpp
-@@ -256,24 +256,25 @@
+@@ -256,24 +256,25 @@ private:
  
  constexpr auto kBarrierTypeRW = 1 << 0;
  constexpr auto kBarrierTypeWaW = 1 << 1;
@@ -212,7 +220,7 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
  
  private:
    /**
-@@ -287,6 +288,15 @@
+@@ -287,6 +288,15 @@ private:
    uint64_t isShared               : 1 = 0;
    uint64_t isSharedPreRaster      : 1 = 0;
    uint64_t lastWriteFromPreRaster : 1 = 0;
@@ -228,9 +236,11 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
  };
  
  class FenceLocalityCheck {
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+index 36cc140..2bc4d38 100644
 --- a/src/util/config/config.cpp
 +++ b/src/util/config/config.cpp
-@@ -28,7 +28,9 @@
+@@ -28,7 +28,9 @@ namespace dxmt {
    public:
      SingletonConfig() {
        merge(Config::getUserConfig());
@@ -241,14 +251,3 @@ The game list matches the Windows path in DXMT_APP_PATH, which a native host set
      };
  
      SingletonConfig(SingletonConfig const&) = delete;             
-@@ -55,6 +57,10 @@
-     /** Outcast: A New Beginning */
-     { R"(\\O2-Win64-Shipping\.exe$)", {{
-       { "d3d11.sampleNaNToZero",   "True" },
-+    }} },
-+    /** God of War: expects to turn UAV barriers off through NVAPI or AGS (DXVK has the same entry) */
-+    { R"(\\GoW\.exe$)", {{
-+      { "d3d11.relaxedBarriers",   "True" },
-     }} },
-     /** Shadow of the Tomb Raider */
-     { R"(\\SotTR\.exe$)", {{

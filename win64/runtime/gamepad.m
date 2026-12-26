@@ -1,9 +1,11 @@
 // Game controllers for XInput, on Apple's GameController framework (Xbox, PlayStation, Switch Pro and MFi
 // controllers, wired or Bluetooth). Up to four controllers take the XInput slots 0-3 in connection order.
 // Buttons and axes are mapped to the Xbox layout XInput reports; rumble goes through CoreHaptics.
+// PlayStation controllers have slots of their own when a game asks for that (gamepad.h; the second half of this file).
 #import <GameController/GameController.h>
 #import <CoreHaptics/CoreHaptics.h>
 #include "rt.h"
+#include "gamepad.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -52,7 +54,14 @@ static void device_change(void) {
     } else
         change_pending = 1;
 }
+static int playstation_connected(GCController *controller);
+static int playstation_disconnected(GCController *controller);
+static void playstation_watch_app(void);
 static void controller_connected(GCController *controller) {
+    if (playstation_connected(controller)) {
+        device_change();
+        return;
+    }
     pthread_mutex_lock(&pads_mutex);
     int slot = -1;
     for (int i = 0; i < MAX_PADS; i++)
@@ -70,6 +79,10 @@ static void controller_connected(GCController *controller) {
     device_change();
 }
 static void controller_disconnected(GCController *controller) {
+    if (playstation_disconnected(controller)) {
+        device_change();
+        return;
+    }
     pthread_mutex_lock(&pads_mutex);
     for (int i = 0; i < MAX_PADS; i++)
         if (pads[i].controller == controller) {
@@ -97,6 +110,7 @@ static void start_watching(void) {
                                usingBlock:^(NSNotification *notification) {
                                    controller_disconnected(notification.object);
                                }];
+        playstation_watch_app();
         for (GCController *controller in GCController.controllers)
             controller_connected(controller);
     };
@@ -293,4 +307,379 @@ void gamepad_battery(int user, uint8_t *type, uint8_t *level) {
         *level = battery_level(battery.batteryLevel);
     }
     pthread_mutex_unlock(&pads_mutex);
+}
+
+// ---------------- PlayStation controllers apart from XInput (gamepad.h) ----------------
+
+enum { LARGE_MOTOR, SMALL_MOTOR, MOTORS };
+typedef struct {
+    CHHapticEngine *engine;
+    id<CHHapticPatternPlayer> player;   // nil while the motor is still
+    uint8_t level;   // what it plays now
+    uint64_t retry_at;   // after a failed start, in nanoseconds of uptime
+} Motor;
+typedef struct {
+    GCController *controller;
+    int dualsense;
+    uint8_t connections;
+    uint8_t wanted[MOTORS];   // the levels the game asked for last
+    uint64_t asked_at;   // and when, in nanoseconds of uptime
+    int watched;   // stop_forgotten_rumble is due
+} PlayStationPad;
+static PlayStationPad playstation_pads[PLAYSTATION_SLOTS];   // under pads_mutex
+static Motor motors[PLAYSTATION_SLOTS][MOTORS];   // touched on output_queue only
+static int playstation_apart;
+static atomic_int app_in_background;
+// Rumble and light run here, in order: starting a haptic engine takes too long for the game's frame.
+static dispatch_queue_t output_queue;
+
+void gamepad_playstation_apart(void) {
+    playstation_apart = 1;
+    output_queue = dispatch_queue_create("gamepad output", DISPATCH_QUEUE_SERIAL);
+}
+
+// ---- rumble (output_queue) ----
+
+static void motor_shut_down(Motor *motor) {
+    motor->engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+    };
+    [motor->engine stopWithCompletionHandler:nil];
+    *motor = (Motor){ 0 };
+}
+
+static int motor_start_engine(Motor *motor, GCController *controller, GCHapticsLocality locality) {
+    CHHapticEngine *engine = [controller.haptics createEngineWithLocality:locality];
+    engine.playsHapticsOnly = YES;
+    engine.autoShutdownEnabled = NO;
+    // The system stops engines by itself, on sleep for example. The next level the game asks for starts a new one.
+    __weak CHHapticEngine *this_engine = engine;
+    dispatch_block_t forget = ^{
+        dispatch_async(output_queue, ^{
+            if (motor->engine && motor->engine == this_engine)
+                *motor = (Motor){ 0 };
+        });
+    };
+    engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+        forget();
+    };
+    engine.resetHandler = forget;
+    if (![engine startAndReturnError:nil])
+        return 0;
+    motor->engine = engine;
+    return 1;
+}
+
+static CHHapticDynamicParameter *motor_intensity(uint8_t level) {
+    return [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+                                                           value:level / 255.0f
+                                                    relativeTime:0];
+}
+
+// A plain player: macOS 27.2's gamecontrollerd drops the connection of a client that makes an advanced one.
+static id<CHHapticPatternPlayer> motor_play(CHHapticEngine *engine, uint8_t level) {
+    CHHapticEventParameter *full = [[CHHapticEventParameter alloc]
+        initWithParameterID:CHHapticEventParameterIDHapticIntensity
+                      value:1.0f];
+    CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                         parameters:@[ full ]
+                                                       relativeTime:0
+                                                           duration:GCHapticDurationInfinite];
+    // the level is part of the pattern: sent after the start, the motor would jump to full strength first
+    CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[ event ]
+                                                            parameters:@[ motor_intensity(level) ]
+                                                                 error:nil];
+    id<CHHapticPatternPlayer> player = pattern ? [engine createPlayerWithPattern:pattern error:nil] : nil;
+    return [player startAtTime:CHHapticTimeImmediate error:nil] ? player : nil;
+}
+
+static void motor_set(Motor *motor, GCController *controller, GCHapticsLocality locality, uint8_t level) {
+    if (level == motor->level)
+        return;
+    int ok;
+    if (!level) {
+        // stopped, not paused: a paused player keeps gamecontrollerd busy (see RT_HAPTICS above)
+        ok = [motor->player stopAtTime:CHHapticTimeImmediate error:nil];
+        motor->player = nil;
+    } else if (motor->player) {
+        ok = [motor->player sendParameters:@[ motor_intensity(level) ] atTime:CHHapticTimeImmediate error:nil];
+    } else {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now < motor->retry_at)
+            return;
+        if (motor->engine || motor_start_engine(motor, controller, locality))
+            motor->player = motor_play(motor->engine, level);
+        if (!motor->player) {
+            rt_log("[gamepad] vibration did not start (%s)\n", locality.UTF8String);
+            motor_shut_down(motor);
+            motor->retry_at = now + NSEC_PER_SEC;   // not a new engine for every level of a rumble
+            return;
+        }
+        ok = 1;
+    }
+    if (ok)
+        motor->level = level;
+    else
+        motor_shut_down(motor);   // the next level the game asks for tries again with a new engine
+}
+
+static void apply_rumble(int slot) {
+    pthread_mutex_lock(&pads_mutex);
+    GCController *controller = playstation_pads[slot].controller;
+    uint8_t large = playstation_pads[slot].wanted[LARGE_MOTOR];
+    uint8_t small = playstation_pads[slot].wanted[SMALL_MOTOR];
+    pthread_mutex_unlock(&pads_mutex);
+    if (!controller.haptics)
+        return;
+    if (app_in_background)
+        large = small = 0;
+    NSSet<GCHapticsLocality> *localities = controller.haptics.supportedLocalities;
+    @try {
+        if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
+            [localities containsObject:GCHapticsLocalityRightHandle]) {
+            motor_set(&motors[slot][LARGE_MOTOR], controller, GCHapticsLocalityLeftHandle, large);
+            motor_set(&motors[slot][SMALL_MOTOR], controller, GCHapticsLocalityRightHandle, small);
+        } else {
+            motor_set(&motors[slot][LARGE_MOTOR], controller, GCHapticsLocalityDefault, large > small ? large : small);
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+#define RUMBLE_TIMEOUT NSEC_PER_SEC
+static void watch_rumble(int slot);
+static void stop_forgotten_rumble(int slot) {
+    pthread_mutex_lock(&pads_mutex);
+    PlayStationPad *pad = &playstation_pads[slot];
+    int running = pad->wanted[LARGE_MOTOR] || pad->wanted[SMALL_MOTOR];
+    int forgotten = running && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - pad->asked_at >= RUMBLE_TIMEOUT;
+    if (forgotten)
+        pad->wanted[LARGE_MOTOR] = pad->wanted[SMALL_MOTOR] = 0;
+    pad->watched = running && !forgotten;
+    int watch_again = pad->watched;
+    pthread_mutex_unlock(&pads_mutex);
+    if (forgotten)
+        apply_rumble(slot);
+    if (watch_again)
+        watch_rumble(slot);
+}
+static void watch_rumble(int slot) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RUMBLE_TIMEOUT), output_queue, ^{
+        stop_forgotten_rumble(slot);
+    });
+}
+
+static void shut_down_motors(int slot) {
+    for (int i = 0; i < MOTORS; i++)
+        motor_shut_down(&motors[slot][i]);
+}
+
+static void shut_down_all_motors(void) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(output_queue, ^{
+        for (int slot = 0; slot < PLAYSTATION_SLOTS; slot++)
+            shut_down_motors(slot);
+        dispatch_semaphore_signal(done);
+    });
+    // a haptics service that doesn't answer must not keep the game from quitting
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2));
+}
+
+void gamepad_playstation_rumble(int slot, uint8_t large, uint8_t small) {
+    if (slot < 0 || slot >= PLAYSTATION_SLOTS || haptics_off())
+        return;
+    pthread_mutex_lock(&pads_mutex);
+    PlayStationPad *pad = &playstation_pads[slot];
+    if (pad->controller) {
+        int changed = pad->wanted[LARGE_MOTOR] != large || pad->wanted[SMALL_MOTOR] != small;
+        pad->wanted[LARGE_MOTOR] = large;
+        pad->wanted[SMALL_MOTOR] = small;
+        pad->asked_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (changed)
+            dispatch_async(output_queue, ^{
+                apply_rumble(slot);
+            });
+        if ((large || small) && !pad->watched) {
+            pad->watched = 1;
+            watch_rumble(slot);
+        }
+    }
+    pthread_mutex_unlock(&pads_mutex);
+}
+
+// ---- connection ----
+
+static void playstation_app_active(int active) {
+    app_in_background = !active;
+    for (int slot = 0; slot < PLAYSTATION_SLOTS; slot++)
+        dispatch_async(output_queue, ^{
+            apply_rumble(slot);
+        });
+}
+static void playstation_watch_app(void) {
+    if (!playstation_apart)
+        return;
+    NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
+    // AppKit's notifications by name: this file is also built for iOS, which has no AppKit
+    [notifications addObserverForName:@"NSApplicationDidResignActiveNotification"
+                               object:nil
+                                queue:nil
+                           usingBlock:^(NSNotification *notification) {
+                               playstation_app_active(0);
+                           }];
+    [notifications addObserverForName:@"NSApplicationDidBecomeActiveNotification"
+                               object:nil
+                                queue:nil
+                           usingBlock:^(NSNotification *notification) {
+                               playstation_app_active(1);
+                           }];
+    atexit(shut_down_all_motors);
+}
+
+// Returns 0 for a controller that belongs in an XInput slot.
+static int playstation_connected(GCController *controller) {
+    if (!playstation_apart || !controller.extendedGamepad)
+        return 0;
+    int dualsense = [controller.productCategory hasPrefix:GCProductCategoryDualSense];
+    int dualshock = [controller.productCategory isEqualToString:GCProductCategoryDualShock4];
+    if (!dualsense && !dualshock)
+        return 0;
+    pthread_mutex_lock(&pads_mutex);
+    int slot = -1;
+    int known = 0;
+    for (int i = PLAYSTATION_SLOTS - 1; i >= 0; i--) {
+        if (playstation_pads[i].controller == controller)
+            known = 1;
+        if (!playstation_pads[i].controller)
+            slot = i;
+    }
+    if (!known && slot >= 0) {
+        PlayStationPad *pad = &playstation_pads[slot];
+        pad->controller = controller;
+        pad->dualsense = dualsense;
+        pad->connections++;
+        controller.playerIndex = (GCControllerPlayerIndex)slot;
+        rt_log("[gamepad] %s connected as PlayStation user %d\n", controller.productCategory.UTF8String, slot + 1);
+    }
+    pthread_mutex_unlock(&pads_mutex);
+    return 1;
+}
+
+static int playstation_disconnected(GCController *controller) {
+    int found = 0;
+    pthread_mutex_lock(&pads_mutex);
+    for (int slot = 0; slot < PLAYSTATION_SLOTS; slot++) {
+        PlayStationPad *pad = &playstation_pads[slot];
+        if (!controller || pad->controller != controller)
+            continue;
+        found = 1;
+        pad->controller = nil;
+        pad->wanted[LARGE_MOTOR] = pad->wanted[SMALL_MOTOR] = 0;
+        dispatch_async(output_queue, ^{
+            shut_down_motors(slot);
+        });
+        rt_log("[gamepad] PlayStation user %d disconnected\n", slot + 1);
+    }
+    pthread_mutex_unlock(&pads_mutex);
+    return found;
+}
+
+// ---- state ----
+
+static uint32_t playstation_buttons(GCExtendedGamepad *gamepad) {
+    uint32_t buttons = 0;
+    if (gamepad.buttonOptions.pressed)
+        buttons |= PS_SHARE;
+    if (gamepad.leftThumbstickButton.pressed)
+        buttons |= PS_L3;
+    if (gamepad.rightThumbstickButton.pressed)
+        buttons |= PS_R3;
+    if (gamepad.buttonMenu.pressed)
+        buttons |= PS_OPTIONS;
+    if (gamepad.dpad.up.pressed)
+        buttons |= PS_UP;
+    if (gamepad.dpad.right.pressed)
+        buttons |= PS_RIGHT;
+    if (gamepad.dpad.down.pressed)
+        buttons |= PS_DOWN;
+    if (gamepad.dpad.left.pressed)
+        buttons |= PS_LEFT;
+    if (gamepad.leftShoulder.pressed)
+        buttons |= PS_L1;
+    if (gamepad.rightShoulder.pressed)
+        buttons |= PS_R1;
+    if (gamepad.buttonY.pressed)
+        buttons |= PS_TRIANGLE;
+    if (gamepad.buttonB.pressed)
+        buttons |= PS_CIRCLE;
+    if (gamepad.buttonA.pressed)
+        buttons |= PS_CROSS;
+    if (gamepad.buttonX.pressed)
+        buttons |= PS_SQUARE;
+    if (gamepad.buttonHome.pressed)
+        buttons |= PS_HOME;
+    return buttons;
+}
+
+// -1 to 1 as the controller reports it: 0 to 255 with the centre at 128
+static uint8_t stick_byte(float value) {
+    value = value < -1 ? -1 : value > 1 ? 1 : value;
+    return (uint8_t)(128.5f + (value < 0 ? value * 128.0f : value * 127.0f));
+}
+
+static void add_touch(PlayStationState *state, GCControllerDirectionPad *finger, uint8_t number) {
+    float x = finger.xAxis.value;
+    float y = finger.yAxis.value;
+    if (x == 0 && y == 0)
+        return;   // GameController reports a lifted finger as the exact centre, and nothing else tells them apart
+    PlayStationTouch *touch = &state->touches[state->touch_count++];
+    touch->x = (uint16_t)((x + 1) / 2 * 1919 + 0.5f);
+    touch->y = (uint16_t)((1 - y) / 2 * 1079 + 0.5f);
+    touch->finger = number;
+}
+
+int gamepad_playstation_state(int slot, PlayStationState *state) {
+    pthread_once(&start_once, start_watching);
+    if (change_pending && rt_last_surface_hwnd)
+        device_change();
+    if (slot < 0 || slot >= PLAYSTATION_SLOTS)
+        return 0;
+    pthread_mutex_lock(&pads_mutex);
+    GCController *controller = playstation_pads[slot].controller;
+    *state = (PlayStationState){ .dualsense = playstation_pads[slot].dualsense,
+                                 .connections = playstation_pads[slot].connections };
+    pthread_mutex_unlock(&pads_mutex);
+    GCExtendedGamepad *gamepad = controller.extendedGamepad;
+    if (!gamepad)
+        return 0;
+    state->buttons = playstation_buttons(gamepad);
+    state->sticks[0] = stick_byte(gamepad.leftThumbstick.xAxis.value);
+    state->sticks[1] = stick_byte(-gamepad.leftThumbstick.yAxis.value);
+    state->sticks[2] = stick_byte(gamepad.rightThumbstick.xAxis.value);
+    state->sticks[3] = stick_byte(-gamepad.rightThumbstick.yAxis.value);
+    state->triggers[0] = (uint8_t)(gamepad.leftTrigger.value * 255.0f + 0.5f);
+    state->triggers[1] = (uint8_t)(gamepad.rightTrigger.value * 255.0f + 0.5f);
+    if (state->triggers[0])
+        state->buttons |= PS_L2;
+    if (state->triggers[1])
+        state->buttons |= PS_R2;
+    // the touchpad has the same names on both controllers
+    GCPhysicalInputProfile *profile = controller.physicalInputProfile;
+    if (profile.buttons[GCInputDualShockTouchpadButton].pressed)
+        state->buttons |= PS_TOUCHPAD;
+    add_touch(state, profile.dpads[GCInputDualShockTouchpadOne], 0);
+    add_touch(state, profile.dpads[GCInputDualShockTouchpadTwo], 1);
+    return 1;
+}
+
+void gamepad_playstation_light(int slot, uint8_t red, uint8_t green, uint8_t blue) {
+    if (slot < 0 || slot >= PLAYSTATION_SLOTS)
+        return;
+    pthread_mutex_lock(&pads_mutex);
+    GCController *controller = playstation_pads[slot].controller;
+    pthread_mutex_unlock(&pads_mutex);
+    if (!controller)
+        return;
+    dispatch_async(output_queue, ^{
+        controller.light.color = [[GCColor alloc] initWithRed:red / 255.0f green:green / 255.0f blue:blue / 255.0f];
+    });
 }

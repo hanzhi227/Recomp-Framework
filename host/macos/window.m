@@ -4,6 +4,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include "host/display.h"
 #include "host/embed.h"
@@ -82,6 +83,7 @@ static NSView *embedded_view;
 static CAMetalLayer *embedded_layer;
 static CALayer *embedded_root;   // for a scaled-drawable window: the studio's black layer, embedded_layer in it
 static void close_every_window(void);
+static BOOL closes_covering_window(NSWindow *window);
 static const HostApp *app_setup;
 
 @interface HostAppDelegate : NSObject <NSApplicationDelegate>
@@ -98,7 +100,8 @@ static const HostApp *app_setup;
         return NSTerminateCancel;
     }
     for (NSWindow *window in app.windows)
-        [window performClose:nil];   // Cmd-Q: every window's close event; the app decides
+        if (!closes_covering_window(window))
+            [window performClose:nil];   // Cmd-Q: every window's close event; the app decides
     return NSTerminateCancel;
 }
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
@@ -228,6 +231,16 @@ void host_largest_screen_pixels(int *width, int *height) {
     });
     *width = most_width;
     *height = most_height;
+}
+
+double host_fullscreen_space_top(void) {
+    __block double top = 0;
+    host_on_main(^{
+        NSScreen *screen = NSScreen.screens.firstObject;
+        if (screen.safeAreaInsets.top > 0)   // the space starts below the menu bar, which can be taller than the camera
+            top = fmax(screen.safeAreaInsets.top, NSApp.mainMenu.menuBarHeight);
+    });
+    return top;
 }
 
 // ---------------- the content view: the Metal layer, and input ----------------
@@ -517,7 +530,18 @@ static void read_modifiers(NSEvent *event, HostKey *key) {
 @property const HostWindowEvents *events;
 @property void *context;
 @property HostWindow *host;   // the HostWindow it is (host_window_of)
+// HostWindowStyle.covering_in_space (see "covering the screen in a fullscreen space")
+@property BOOL coversInSpace;
+@property BOOL spaceStyled;   // it has the style and the frame for the space, not the runtime's
+@property NSWindowStyleMask runtimeStyle;   // the style the runtime asked for last
+@property NSSize coveringPixels;   // the size the runtime asked to cover the screen with
+@property BOOL spaceWanted;   // to go into the space as soon as it can
+@property BOOL spaceMoving;   // on its way into or out of the space
+@property BOOL placePending;   // to be placed at pendingPlace (pixels) once it is out of the space
+@property NSRect pendingPlace;
 @end
+static void fit_to_space(HostNSWindow *cocoa_window);
+static void settle_space(HostNSWindow *cocoa_window);
 @implementation HostNSWindow
 // An embedded window stays invisible whatever else sets its alpha (a game's own code can, for every window it has):
 // the studio shows its content, and the window would show over the desktop behind the studio.
@@ -535,11 +559,52 @@ static void read_modifiers(NSEvent *event, HostKey *key) {
         self.events->close(self.context);
     return NO;
 }
+// The menu bar stays away when the mouse reaches the top of the screen, as over the desktop (update_presentation).
+- (NSApplicationPresentationOptions)window:(NSWindow *)window
+      willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposed {
+    if (!self.coversInSpace)
+        return proposed;
+    return NSApplicationPresentationFullScreen | NSApplicationPresentationHideDock |
+           NSApplicationPresentationHideMenuBar;
+}
+// AppKit can't start another move from inside these: what is still to do follows on the next turn of the run loop.
+- (void)spaceMoveEnded {
+    self.spaceMoving = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        settle_space(self);
+    });
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    self.spaceMoving = YES;
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    [self spaceMoveEnded];
+}
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+    [self spaceMoveEnded];
+}
+- (void)windowWillExitFullScreen:(NSNotification *)notification {
+    self.spaceMoving = YES;
+}
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    [self spaceMoveEnded];
+}
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+    self.spaceMoving = NO;   // tried again when the runtime next places the window
+}
 - (void)windowDidResize:(NSNotification *)notification {
+    if (self.spaceStyled) {
+        fit_to_space(self);
+        return;
+    }
     if (self.events->resized)
         self.events->resized(self.context, self.zoomed);
 }
 - (void)windowDidMove:(NSNotification *)notification {
+    if (self.spaceStyled) {
+        fit_to_space(self);
+        return;
+    }
     if (self.events->moved)
         self.events->moved(self.context);
 }
@@ -816,6 +881,137 @@ static void embed_window(HostNSWindow *cocoa_window) {
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
 }
 
+// ---------------- covering the screen in a fullscreen space (HostWindowStyle.covering_in_space) ----------------
+//
+// AppKit moves an ordinary titled window into the space, and gives it back when the player leaves it. The moves are
+// animated and end later, while the runtime may place the window again at any time: the window keeps what the runtime
+// asked for last, and settle_space does it once the window is still.
+
+// Where the covering window's picture is on the desktop, for the cursor's position in the runtime's pixels. Games ask
+// for it from any thread, all the time, so they don't wait for the main thread.
+static pthread_mutex_t picture_lock = PTHREAD_MUTEX_INITIALIZER;
+static double picture_points_per_pixel;   // 0: no such window, the runtime's pixel space holds everywhere
+static double picture_x;
+static double picture_y;
+
+static void set_picture(double points_per_pixel, double x, double y) {
+    pthread_mutex_lock(&picture_lock);
+    picture_points_per_pixel = points_per_pixel;
+    picture_x = x;
+    picture_y = y;
+    pthread_mutex_unlock(&picture_lock);
+}
+
+static void cursor_pixel_space(double *points_per_pixel, double *offset_x, double *offset_y) {   // any thread
+    pthread_mutex_lock(&picture_lock);
+    *points_per_pixel = picture_points_per_pixel;
+    *offset_x = picture_x;
+    *offset_y = picture_y;
+    pthread_mutex_unlock(&picture_lock);
+    if (*points_per_pixel <= 0)
+        host_app_pixel_space(points_per_pixel, offset_x, offset_y);
+}
+
+// The view as large as fits the area at the aspect of width x height pixels, centred, its layer that many pixels.
+static void fit_view(HostNSWindow *cocoa_window, NSSize area, double width, double height) {
+    double points_per_pixel = fmin(area.width / width, area.height / height);
+    NSRect view = NSMakeRect((area.width - width * points_per_pixel) / 2, (area.height - height * points_per_pixel) / 2,
+                             width * points_per_pixel, height * points_per_pixel);
+    cocoa_window.view.autoresizingMask = NSViewNotSizable;
+    cocoa_window.view.frame = view;
+    cocoa_window.view.pixelsPerPoint = 1.0 / points_per_pixel;
+    content_layer(cocoa_window).contentsScale = 1.0 / points_per_pixel;   // drawable = width x height
+}
+
+static void fit_to_space(HostNSWindow *cocoa_window) {
+    NSSize area = cocoa_window.contentView.bounds.size;
+    if (area.width < 1 || area.height < 1)
+        return;
+    fit_view(cocoa_window, area, cocoa_window.coveringPixels.width, cocoa_window.coveringPixels.height);
+    HostView *view = cocoa_window.view;
+    NSRect picture = [cocoa_window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
+    set_picture(1.0 / view.pixelsPerPoint, picture.origin.x, main_height() - NSMaxY(picture));
+}
+
+// The window the space is entered from and left to: titled, the picture filling most of the desktop without bars.
+static void style_for_space(HostNSWindow *cocoa_window, NSScreen *screen) {
+    cocoa_window.spaceStyled = YES;
+    cocoa_window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    cocoa_window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable |
+                             NSWindowStyleMaskMiniaturizable;
+    NSRect desktop = screen.visibleFrame;
+    NSSize pixels = cocoa_window.coveringPixels;
+    double scale = 0.8 * fmin(desktop.size.width / pixels.width, desktop.size.height / pixels.height);
+    NSRect content = NSMakeRect(0, 0, pixels.width * scale, pixels.height * scale);
+    content.origin.x = NSMidX(desktop) - content.size.width / 2;
+    content.origin.y = NSMidY(desktop) - content.size.height / 2;
+    [cocoa_window setFrame:[cocoa_window frameRectForContentRect:content] display:NO];
+    [cocoa_window makeFirstResponder:cocoa_window.view];
+}
+
+static void restore_runtime_style(HostNSWindow *cocoa_window) {
+    cocoa_window.spaceStyled = NO;
+    cocoa_window.spaceWanted = NO;
+    set_picture(0, 0, 0);
+    cocoa_window.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
+    // the view fills the window again first: the resize events of the new style and place report its size
+    cocoa_window.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    cocoa_window.view.frame = cocoa_window.contentView.bounds;
+    cocoa_window.styleMask = cocoa_window.runtimeStyle;
+    [cocoa_window makeFirstResponder:cocoa_window.view];
+}
+
+static BOOL is_in_space(HostNSWindow *cocoa_window) {
+    return (cocoa_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
+
+// AppKit's own window for the title bar in a space passes a close on to the window in it, which is asked itself: the
+// runtime would hear of one Quit twice.
+static BOOL closes_covering_window(NSWindow *window) {
+    if ([window isKindOfClass:[HostNSWindow class]])
+        return NO;
+    for (NSWindow *other in NSApp.windows) {
+        if (![other isKindOfClass:[HostNSWindow class]])
+            continue;
+        HostNSWindow *cocoa_window = (HostNSWindow *)other;
+        if (cocoa_window.spaceStyled && is_in_space(cocoa_window))
+            return YES;
+    }
+    return NO;
+}
+
+// Takes the next step towards what the runtime asked for last.
+static void settle_space(HostNSWindow *cocoa_window) {
+    if (!cocoa_window.host || !cocoa_window.spaceStyled || cocoa_window.spaceMoving)
+        return;
+    if (is_in_space(cocoa_window)) {
+        cocoa_window.spaceWanted = NO;
+        if (cocoa_window.placePending)
+            [cocoa_window toggleFullScreen:nil];
+    } else if (cocoa_window.placePending) {
+        NSRect place = cocoa_window.pendingPlace;
+        cocoa_window.placePending = NO;
+        host_window_place(cocoa_window.host, (int)place.origin.x, (int)place.origin.y, (int)place.size.width,
+                          (int)place.size.height);
+    } else if (cocoa_window.spaceWanted && cocoa_window.visible) {
+        cocoa_window.spaceWanted = NO;
+        [cocoa_window toggleFullScreen:nil];
+    }
+}
+
+// A window that covers the screen already stays where the player put it: games place it again and again.
+static void cover_in_space(HostNSWindow *cocoa_window, NSScreen *screen, int width, int height) {
+    cocoa_window.coveringPixels = NSMakeSize(width, height);
+    cocoa_window.placePending = NO;
+    if (!cocoa_window.covering)
+        cocoa_window.spaceWanted = YES;
+    cocoa_window.covering = YES;
+    if (!cocoa_window.spaceStyled)
+        style_for_space(cocoa_window, screen);
+    fit_to_space(cocoa_window);
+    settle_space(cocoa_window);
+}
+
 HostWindow *host_window_new(int x, int y, int width, int height, HostWindowStyle style, const char *title,
                             const HostWindowEvents *events, void *context) {
     NSString *title_ns = title_string(title);
@@ -829,6 +1025,8 @@ HostWindow *host_window_new(int x, int y, int width, int height, HostWindowStyle
         cocoa_window.events = events;
         cocoa_window.context = context;
         cocoa_window.host = window;
+        cocoa_window.coversInSpace = style.covering_in_space != 0;
+        cocoa_window.runtimeStyle = style_mask(style);
         cocoa_window.delegate = cocoa_window;
         cocoa_window.releasedWhenClosed = NO;
         cocoa_window.acceptsMouseMovedEvents = YES;
@@ -872,6 +1070,8 @@ void host_window_free(HostWindow *window) {
     host_on_main(^{
         HostNSWindow *cocoa_window = (__bridge_transfer HostNSWindow *)window->window;
         cocoa_window.host = NULL;   // freed below, while AppKit may still hold the window
+        if (cocoa_window.spaceStyled)
+            set_picture(0, 0, 0);
         cocoa_window.delegate = nil;
         [cocoa_window orderOut:nil];
         [cocoa_window close];
@@ -892,6 +1092,7 @@ void host_window_show(HostWindow *window, int show, int activate) {
             [cocoa_window makeKeyAndOrderFront:nil];
         } else
             [cocoa_window orderFront:nil];
+        settle_space(cocoa_window);   // covering the screen since before it was shown
         update_presentation();
     });
 }
@@ -975,7 +1176,7 @@ void host_window_state(HostWindow *window, int *minimized, int *zoomed, int *vis
     host_on_main(^{
         HostNSWindow *cocoa_window = ns_window(window);
         is_minimized = cocoa_window.miniaturized;
-        is_zoomed = cocoa_window.zoomed;
+        is_zoomed = cocoa_window.zoomed && !cocoa_window.spaceStyled;   // AppKit calls a window in a space zoomed
         is_visible = cocoa_window.visible;
     });
     *minimized = is_minimized;
@@ -986,6 +1187,9 @@ void host_window_state(HostWindow *window, int *minimized, int *zoomed, int *vis
 void host_window_set_style(HostWindow *window, HostWindowStyle style) {
     host_on_main(^{
         HostNSWindow *cocoa_window = ns_window(window);
+        cocoa_window.runtimeStyle = style_mask(style);
+        if (cocoa_window.spaceStyled)
+            return;   // the runtime's style comes back when it places the window (restore_runtime_style)
         NSRect content = [cocoa_window contentRectForFrameRect:cocoa_window.frame];
         cocoa_window.styleMask = style_mask(style);
         [cocoa_window setFrame:[cocoa_window frameRectForContentRect:content] display:YES];
@@ -1017,6 +1221,14 @@ void host_window_place(HostWindow *window, int x, int y, int width, int height) 
     host_on_main(^{
         HostNSWindow *cocoa_window = ns_window(window);
         cocoa_window.covering = NO;
+        if (cocoa_window.spaceStyled && (cocoa_window.spaceMoving || is_in_space(cocoa_window))) {
+            cocoa_window.pendingPlace = NSMakeRect(x, y, width, height);
+            cocoa_window.placePending = YES;
+            settle_space(cocoa_window);
+            return;
+        }
+        if (cocoa_window.spaceStyled)
+            restore_runtime_style(cocoa_window);
         [cocoa_window setFrame:[cocoa_window frameRectForContentRect:pixels_to_screen(x, y, width, height)]
                        display:YES];
         cocoa_window.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -1038,18 +1250,16 @@ int host_window_place_covering(HostWindow *window, int width, int height) {
         if (!screens.count)
             return;
         HostNSWindow *cocoa_window = ns_window(window);
+        if (cocoa_window.coversInSpace && !is_embedded(cocoa_window)) {
+            cover_in_space(cocoa_window, screens[0], width, height);
+            placed = 1;
+            return;
+        }
         cocoa_window.covering = YES;
         covering_used = YES;
         NSRect screen = ((NSScreen *)screens[0]).frame;
-        double points_per_pixel = fmin(screen.size.width / width, screen.size.height / height);
-        NSRect view = NSMakeRect((screen.size.width - width * points_per_pixel) / 2,
-                                 (screen.size.height - height * points_per_pixel) / 2, width * points_per_pixel,
-                                 height * points_per_pixel);
         [cocoa_window setFrame:screen display:YES];
-        cocoa_window.view.autoresizingMask = NSViewNotSizable;
-        cocoa_window.view.frame = view;
-        cocoa_window.view.pixelsPerPoint = 1.0 / points_per_pixel;
-        content_layer(cocoa_window).contentsScale = 1.0 / points_per_pixel;   // drawable = width x height
+        fit_view(cocoa_window, screen.size, width, height);
         update_presentation();
         if (is_embedded(cocoa_window)) {   // covering the screen: the studio's window goes fullscreen
             sync_embedded_layer();
@@ -1067,6 +1277,14 @@ void host_window_content(HostWindow *window, int *x, int *y, int *width, int *he
     __block int content_height;
     host_on_main(^{
         HostNSWindow *cocoa_window = ns_window(window);
+        if (cocoa_window.placePending) {   // where it is about to be
+            NSRect place = cocoa_window.pendingPlace;
+            content_x = (int)place.origin.x;
+            content_y = (int)place.origin.y;
+            content_width = (int)place.size.width;
+            content_height = (int)place.size.height;
+            return;
+        }
         NSRect content = [cocoa_window convertRectToScreen:[cocoa_window.view convertRect:cocoa_window.view.bounds
                                                                                    toView:nil]];
         screen_to_pixels(content, &content_x, &content_y, &content_width, &content_height);
@@ -1129,7 +1347,7 @@ void host_cursor_position(int *x, int *y) {
     double points_per_pixel;
     double offset_x;
     double offset_y;
-    host_app_pixel_space(&points_per_pixel, &offset_x, &offset_y);
+    cursor_pixel_space(&points_per_pixel, &offset_x, &offset_y);
     *x = (int)lround((location.x - offset_x) / points_per_pixel);
     *y = (int)lround((main_height() - location.y - offset_y) / points_per_pixel);
 }
@@ -1138,7 +1356,7 @@ void host_cursor_move(int x, int y) {
     double points_per_pixel;
     double offset_x;
     double offset_y;
-    host_app_pixel_space(&points_per_pixel, &offset_x, &offset_y);
+    cursor_pixel_space(&points_per_pixel, &offset_x, &offset_y);
     host_mouse_warp(offset_x + x * points_per_pixel, offset_y + y * points_per_pixel);
     host_mouse_follow(1);   // no input freeze after the warp
 }

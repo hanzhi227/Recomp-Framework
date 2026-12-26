@@ -3,7 +3,7 @@
 
 usage: make_app.py BINARY GAME_EXE OUT.app [--name NAME] [--display-name NAME] [--bundle-id ID] [--category UTI]
                    [--version V] [--min-macos V]
-                   [--resource FILE[=NAME]]... [--lib DYLIB]... [--icon IMAGE] [--no-vulkan]
+                   [--resource FILE[=NAME]]... [--lib DYLIB]... [--icon IMAGE] [--game-mode] [--no-vulkan]
   BINARY    the linked runtime + recompiled game (build/boot)
   GAME_EXE  the original Windows executable, used only for its icon
   --name    executable name (default: OUT.app's name)
@@ -13,6 +13,7 @@ usage: make_app.py BINARY GAME_EXE OUT.app [--name NAME] [--display-name NAME] [
   --lib       copy DYLIB into Contents/Frameworks (signed), e.g. a d3d9 backend the runtime dlopens
   --icon      the app icon from IMAGE (any format sips reads; center-cropped to a square) instead of the exe's,
               for games whose exe icon is tiny
+  --game-mode the app supports Game Mode, which macOS turns on while it is fullscreen (LSSupportsGameMode)
   --no-vulkan an OpenGL game: no Vulkan driver in the bundle
 The app finds the game folder itself on launch (see win64/runtime/boot.c), so no game data goes in the bundle.
 """
@@ -50,6 +51,9 @@ libs = []
 while "--lib" in args:
     libs.append(opt("--lib", None))
 icon_image = opt("--icon", None)
+game_mode = "--game-mode" in args
+if game_mode:
+    args.remove("--game-mode")
 no_vulkan = "--no-vulkan" in args
 if no_vulkan:
     args.remove("--no-vulkan")
@@ -135,6 +139,7 @@ with open(os.path.join(contents, "Info.plist"), "wb") as f:
         "CFBundleVersion": "1",
         "LSMinimumSystemVersion": min_macos,
         "LSApplicationCategoryType": category,
+        **({"LSSupportsGameMode": True} if game_mode else {}),
         "NSHighResolutionCapable": True,
         # online services of older games often use plain http://
         "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},

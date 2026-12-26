@@ -1,4 +1,4 @@
-// Win32 and C runtime functions first needed by God of War: INI files, the ANSI forms of functions that already had
+// Win32 and C runtime functions: INI files, the ANSI forms of functions that already had
 // a wide one, tokenizers, and the multi-precision helpers of MSVC's <random>.
 #include "rt.h"
 #include "ucrt.h"

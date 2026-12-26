@@ -1,0 +1,531 @@
+DXMT: DLSS super resolution on MetalFX in a native build
+
+nvngx builds natively, takes the reactive mask, says when an upscale fails, starts a new feature without history, and
+lets go of scalers no longer used (hundreds of megabytes each). The order of NVNGXParameter's Get functions is now the
+one MSVC gives them.
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index d2ef5d4..d8feed9 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5185,11 +5185,13 @@ class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
+     WMTPixelFormat output_pixel_format;
+     WMTPixelFormat depth_pixel_format;
+     WMTPixelFormat motion_vector_pixel_format;
++    WMTPixelFormat reactive_mask_pixel_format;
+     bool auto_exposure;
+     uint32_t input_width;
+     uint32_t input_height;
+     uint32_t output_width;
+     uint32_t output_height;
++    uint64_t last_used_frame;
+     Rc<TemporalScaler> scaler;
+     Rc<Texture> mv_downscaled;
+   };
+@@ -5229,26 +5231,42 @@ public:
+     return WMTPixelFormatInvalid;
+   }
+ 
+-  void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
++  HRESULT STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
+     std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
+-    Rc<Texture> input, output, depth, motion_vector, exposure;
++    if (!pDesc->Color || !pDesc->Output || !pDesc->Depth || !pDesc->MotionVector)
++      return E_INVALIDARG;
++    Rc<Texture> input, output, depth, motion_vector, exposure, reactive_mask;
+     if (!(input = static_cast<D3D11ResourceCommon *>(pDesc->Color)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (!(output = static_cast<D3D11ResourceCommon *>(pDesc->Output)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (!(depth = static_cast<D3D11ResourceCommon *>(pDesc->Depth)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (!(motion_vector = static_cast<D3D11ResourceCommon *>(pDesc->MotionVector)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (pDesc->ExposureTexture && !(exposure = static_cast<D3D11ResourceCommon *>(pDesc->ExposureTexture)->texture()))
+-      return;
++      return E_INVALIDARG;
++    if (pDesc->ReactiveMask)
++      reactive_mask = static_cast<D3D11ResourceCommon *>(pDesc->ReactiveMask)->texture();
++    // MetalFX wants it in the size of the input; it is only a hint, so do without rather than fail
++    if (reactive_mask && (reactive_mask->width() != input->width() || reactive_mask->height() != input->height()))
++      reactive_mask = nullptr;
++    WMTPixelFormat reactive_mask_format = reactive_mask ? reactive_mask->pixelFormat() : WMTPixelFormatInvalid;
+ 
+     WMTPixelFormat motion_vector_format = GetCorrectMotionVectorFormat(motion_vector->pixelFormat());
+     if (motion_vector_format == WMTPixelFormatInvalid) {
+       ERR("TemporalUpscale: invalid motion vector format ", motion_vector->pixelFormat());
+-      return;
++      return E_INVALIDARG;
+     }
+ 
++    // A scaler holds hundreds of megabytes at high resolutions: drop those another one took the place of. Commands
++    // not finished by the GPU keep their own reference. A scaler alone stays, as making it again takes 100 ms.
++    uint64_t current_frame = ctx_->device->GetDXMTDevice().queue().CurrentFrameSeq();
++    if (scaler_cache_.size() > 1)
++      std::erase_if(scaler_cache_, [=](const CachedTemporalScaler &entry) {
++        return entry.last_used_frame + kUnusedScalerFrames < current_frame;
++      });
++
+     Rc<TemporalScaler> scaler;
+     Rc<Texture> mv_downscaled;
+ 
+@@ -5262,8 +5280,10 @@ public:
+       if(output->pixelFormat() != entry.output_pixel_format) continue;
+       if(depth->pixelFormat() != entry.depth_pixel_format) continue;
+       if(motion_vector_format != entry.motion_vector_pixel_format) continue;
++      if(reactive_mask_format != entry.reactive_mask_pixel_format) continue;
+       if(pDesc->MotionVectorInDisplayRes != (entry.mv_downscaled != nullptr)) continue;
+ 
++      entry.last_used_frame = current_frame;
+       scaler = entry.scaler;
+       mv_downscaled = entry.mv_downscaled;
+       break;
+@@ -5275,11 +5295,14 @@ public:
+       scaler_entry.output_pixel_format = output->pixelFormat();
+       scaler_entry.depth_pixel_format = depth->pixelFormat();
+       scaler_entry.motion_vector_pixel_format = motion_vector_format;
++      scaler_entry.reactive_mask_pixel_format = reactive_mask_format;
++      scaler_entry.last_used_frame = current_frame;
+       WMTFXTemporalScalerInfo info;
+       info.color_format = scaler_entry.color_pixel_format;
+       info.output_format = scaler_entry.output_pixel_format;
+       info.depth_format = scaler_entry.depth_pixel_format;
+       info.motion_format = motion_vector_format;
++      info.reactive_mask_format = reactive_mask_format;
+       scaler_entry.auto_exposure = pDesc->AutoExposure;
+       scaler_entry.input_width = input->width();
+       scaler_entry.input_height = input->height();
+@@ -5295,6 +5318,12 @@ public:
+       info.input_content_max_scale =  3.0f;
+       info.requires_synchronous_initialization = true;
+       scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
++      Logger::info(str::format(
++          "TemporalUpscale: ", scaler_entry.scaler->scaler() ? "new" : "failed to create a", " MetalFX scaler, ",
++          info.input_width, "x", info.input_height, " to ", info.output_width, "x", info.output_height,
++          ", pixel formats: color ", info.color_format, " output ", info.output_format, " depth ", info.depth_format,
++          " motion ", motion_vector->pixelFormat(), " reactive mask ", info.reactive_mask_format
++      ));
+       if (pDesc->MotionVectorInDisplayRes) {
+         WMTTextureInfo tex_info;
+         tex_info.width = scaler_entry.input_width;
+@@ -5315,15 +5344,16 @@ public:
+       }
+       scaler = scaler_entry.scaler;
+       scaler_cache_.push_back(std::move(scaler_entry));
+-      // to simplify implementation, the created scalers are never destroyed
+-      // as they are not expected to be created frequently
+     }
++    if (!scaler->scaler())
++      return E_FAIL;
+ 
+     ctx_->InvalidateCurrentPass();
+     ctx_->EmitOP([input = std::move(input), output = std::move(output),
+                   depth = std::move(depth),
+                   motion_vector = std::move(motion_vector),
+-                  exposure = std::move(exposure), scaler = std::move(scaler),
++                  exposure = std::move(exposure),
++                  reactive_mask = std::move(reactive_mask), scaler = std::move(scaler),
+                   props =
+                       WMTFXTemporalScalerProps{
+                           pDesc->InputContentWidth,
+@@ -5362,11 +5392,14 @@ public:
+         WMTFXTemporalScalerProps new_props = props;
+         new_props.motion_vector_scale_x = 1.0;
+         new_props.motion_vector_scale_y = 1.0;
+-        enc.upscaleTemporal(input, output, depth, mv_downscaled, mv_downscaled->fullView, exposure, scaler, new_props);
++        enc.upscaleTemporal(
++            input, output, depth, mv_downscaled, mv_downscaled->fullView, exposure, reactive_mask, scaler, new_props
++        );
+       } else {
+-        enc.upscaleTemporal(input, output, depth, motion_vector, mv_view, exposure, scaler, props);
++        enc.upscaleTemporal(input, output, depth, motion_vector, mv_view, exposure, reactive_mask, scaler, props);
+       }
+     });
++    return S_OK;
+   }
+ 
+   void STDMETHODCALLTYPE BeginUAVOverlap() final {
+@@ -5400,6 +5433,8 @@ public:
+ 
+ private:
+ 
++  static constexpr uint64_t kUnusedScalerFrames = 120;
++
+   MTLD3D11DeviceContextImplBase<ContextInternalState> *ctx_;
+   std::vector<CachedTemporalScaler> scaler_cache_;
+ };
+diff --git a/src/d3d11/d3d11_interfaces.hpp b/src/d3d11/d3d11_interfaces.hpp
+index ff4bb2b..66617ea 100644
+--- a/src/d3d11/d3d11_interfaces.hpp
++++ b/src/d3d11/d3d11_interfaces.hpp
+@@ -19,12 +19,13 @@ struct MTL_TEMPORAL_UPSCALE_D3D11_DESC {
+   ID3D11Resource *ExposureTexture;
+   FLOAT JitterOffsetX;
+   FLOAT JitterOffsetY;
++  ID3D11Resource *ReactiveMask; // can be null; where it is 1, the pixel's history is ignored
+ };
+ 
+ DEFINE_COM_INTERFACE("43ace3ce-1956-448b-a4eb-aee68bdeb283",
+                      IMTLD3D11ContextExt)
+     : public IUnknown{
+-   virtual void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) = 0;
++   virtual HRESULT STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) = 0;
+    virtual void STDMETHODCALLTYPE BeginUAVOverlap() = 0;
+    virtual void STDMETHODCALLTYPE EndUAVOverlap() = 0;
+ };
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 344c49f..1042520 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -569,7 +569,7 @@ ArgumentEncodingContext::upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc
+ void
+ ArgumentEncodingContext::upscaleTemporal(
+     Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
+-    Rc<Texture> &exposure, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
++    Rc<Texture> &exposure, Rc<Texture> &reactive_mask, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
+ ) {
+   assert(!encoder_current);
+   auto encoder_info = allocate<TemporalUpscaleData>();
+@@ -588,6 +588,10 @@ ArgumentEncodingContext::upscaleTemporal(
+   if (exposure) {
+     encoder_info->exposure = access(exposure, exposure->fullView, ResourceAccess::Read).texture;
+   }
++  if (reactive_mask) {
++    encoder_info->reactive_mask = access(reactive_mask, reactive_mask->fullView, ResourceAccess::Read).texture;
++    encoder_info->props.reactive_mask = encoder_info->reactive_mask;
++  }
+   endPass();
+ }
+ 
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index db64120..5999e50 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -282,6 +282,7 @@ struct TemporalUpscaleData : EncoderData {
+   WMT::Reference<WMT::Texture> depth;
+   WMT::Reference<WMT::Texture> motion_vector;
+   WMT::Reference<WMT::Texture> exposure;
++  WMT::Reference<WMT::Texture> reactive_mask;
+   Rc<TemporalScaler> scaler;
+   WMTFXTemporalScalerProps props;
+ };
+@@ -672,7 +673,8 @@ public:
+ 
+   void upscaleTemporal(
+       Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
+-      Rc<Texture> &exposure, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
++      Rc<Texture> &exposure, Rc<Texture> &reactive_mask, Rc<TemporalScaler> &scaler,
++      const WMTFXTemporalScalerProps &props
+   );
+ 
+   void signalEvent(uint64_t value);
+diff --git a/src/nvngx/meson.build b/src/nvngx/meson.build
+index b94ad4b..f71420d 100644
+--- a/src/nvngx/meson.build
++++ b/src/nvngx/meson.build
+@@ -10,13 +10,14 @@ nvngx_dll = shared_library('nvngx', nvngx_src,
+   dependencies        : [ dxgi_dep, util_dep, winemetal_dep ],
+   include_directories : [ dxmt_include_path ],
+   install             : true,
+-  install_dir         : windows_builtin_install_dir,
++  install_dir         : get_variable('windows_builtin_install_dir', ''),
+   link_args           : nvngx_ld_args,
+   link_depends        : [ nvngx_link_depends ],
+   install_tag         : 'nvext',
+ )
+ 
+-# always build as a wine-builtin dll
++# always build as a wine-builtin dll, except natively
++if dxmt_crossbuild
+ custom_target('postprocess_libnvngx',
+   input : nvngx_dll,
+   output: 'nvngx.dll.postproc',
+@@ -24,3 +25,4 @@ custom_target('postprocess_libnvngx',
+   depends : nvngx_dll,
+   build_by_default : true
+ )
++endif
+diff --git a/src/nvngx/nvngx.cpp b/src/nvngx/nvngx.cpp
+index 1b353e8..d99d663 100644
+--- a/src/nvngx/nvngx.cpp
++++ b/src/nvngx/nvngx.cpp
+@@ -7,22 +7,44 @@
+ #include "../d3d11/d3d11_interfaces.hpp"
+ #include "../dxgi/dxgi_interfaces.h"
+ #include <cmath>
++#include <cstring>
++#include <memory>
+ 
+ namespace dxmt {
+ Logger Logger::s_instance("nvngx.log");
+ 
++static NVNGX_RESULT
++CheckSuperSamplingSupport(IMTLD3D11ContextExt1 *context) {
++  BOOL supported = false;
++  if (FAILED(context->CheckFeatureSupport(MTL_FEATURE_METALFX_TEMPORAL_SCALER, &supported, sizeof(supported))) || !supported)
++    return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++  return NVNGX_RESULT_OK;
++}
++
++static NVNGX_RESULT
++CheckSuperSamplingSupport(ID3D11Device *device) {
++  if (!device)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  Com<ID3D11DeviceContext> context;
++  device->GetImmediateContext(&context);
++  Com<IMTLD3D11ContextExt1> context_ext;
++  if (FAILED(context->QueryInterface(IID_PPV_ARGS(&context_ext))))
++    return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++  return CheckSuperSamplingSupport(context_ext.ptr());
++}
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_Init_Ext(
+     unsigned long long id, const wchar_t *path, ID3D11Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
+-  return NVNGX_RESULT_OK;
++  return CheckSuperSamplingSupport(device);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_Init(
+     unsigned long long id, const wchar_t *path, ID3D11Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
+-  return NVNGX_RESULT_OK;
++  return CheckSuperSamplingSupport(device);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+@@ -30,7 +52,7 @@ NVSDK_NGX_D3D11_Init_ProjectID(
+     const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
+     ID3D11Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
+-  return NVNGX_RESULT_OK;
++  return CheckSuperSamplingSupport(device);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+@@ -38,7 +60,7 @@ NVSDK_NGX_D3D11_Init_with_ProjectID(
+     const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
+     ID3D11Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
+-  return NVNGX_RESULT_OK;
++  return CheckSuperSamplingSupport(device);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+@@ -50,10 +72,7 @@ NVSDK_NGX_D3D11_CreateFeature(
+   if (FAILED(context->QueryInterface(IID_PPV_ARGS(&pCtxExt))))
+     return NVNGX_RESULT_INVALID_PARAMETER;
+   if (feature == NVNGX_FEATURE_SUPERSAMPLING) {
+-    BOOL feature_supported = false;
+-    if (FAILED(pCtxExt->CheckFeatureSupport(MTL_FEATURE_METALFX_TEMPORAL_SCALER, &feature_supported, sizeof(feature_supported))))
+-      return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+-    if (!feature_supported)
++    if (NVNGX_FAILED(CheckSuperSamplingSupport(pCtxExt.ptr())))
+       return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+ 
+     auto dlss = std::make_unique<DLSSFeature>();
+@@ -90,11 +109,11 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+   case NVNGX_FEATURE_SUPERSAMPLING: {
+     auto dlss = static_cast<DLSSFeature *>((void *)handle);
+ 
+-    IMTLD3D11ContextExt *pCtxExt = nullptr;
++    Com<IMTLD3D11ContextExt> pCtxExt;
+     if (FAILED(context->QueryInterface(IID_PPV_ARGS(&pCtxExt))))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+ 
+-    ID3D11Texture2D *input, *output, *depth, *mv, *exposure = nullptr;
++    ID3D11Texture2D *input, *output, *depth, *mv, *exposure = nullptr, *bias_mask = nullptr;
+ 
+     if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Color, (ID3D11Resource **)&input)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+@@ -105,6 +124,7 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+     if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MotionVectors, (ID3D11Resource **)&mv)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+     parameters->Get(NVNGX_Parameter_ExposureTexture, (ID3D11Resource **)&exposure);
++    parameters->Get(NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, (ID3D11Resource **)&bias_mask);
+ 
+     uint32_t width = 0, height = 0;
+     if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width)))
+@@ -121,6 +141,7 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+     desc.Depth = depth;
+     desc.MotionVector = mv;
+     desc.ExposureTexture = exposure;
++    desc.ReactiveMask = bias_mask;
+     desc.DepthReversed = bool(dlss->flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED);
+     desc.AutoExposure = bool(dlss->flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE);
+     desc.MotionVectorInDisplayRes = !bool(dlss->flag & NVNGX_DLSS_FLAG_MV_LOWRES);
+@@ -132,7 +153,8 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+ 
+     int reset = 0;
+     parameters->Get(NVNGX_Parameter_Reset, &reset);
+-    desc.InReset = reset;
++    // a new feature may get a scaler an earlier one left its history in
++    desc.InReset = reset || !dlss->evaluated;
+ 
+     if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_X, &desc.MotionVectorScaleX)))
+       desc.MotionVectorScaleX = 1.0;
+@@ -141,12 +163,10 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+     if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &desc.PreExposure)))
+       desc.PreExposure = 1.0;
+ 
+-    pCtxExt->TemporalUpscale(&desc);
+-
+-    pCtxExt->Release();
+-
++    if (FAILED(pCtxExt->TemporalUpscale(&desc)))
++      return NVNGX_RESULT_FAIL;
++    dlss->evaluated = true;
+     return NVNGX_RESULT_OK;
+-    break;
+   }
+   default:
+     break;
+@@ -245,8 +265,8 @@ NVNGX_DLSS_GetOptimalSettingsCallback(NVNGXParameter *params) {
+   params->Set(NVNGX_Parameter_OutHeight, out_height);
+   params->Set(NVNGX_Parameter_Sharpness, 0.0f);
+ 
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, (unsigned int)std::ceil(width / 3));
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, (unsigned int)std::ceil(height / 3));
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, (unsigned int)std::ceil(width / 3.0f));
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, (unsigned int)std::ceil(height / 3.0f));
+ 
+   params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, width);
+   params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, height);
+@@ -318,7 +338,7 @@ NVSDK_NGX_D3D11_GetFeatureRequirements(
+   if (discovery_info->FeatureID == NVNGX_FEATURE_SUPERSAMPLING) {
+     requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_SUPPORTED;
+     requirement->MinHWArchitecture = 0;
+-    strcpy_s(requirement->MinOSVersion, "10.0.16299.0"); // v1709
++    strcpy(requirement->MinOSVersion, "10.0.16299.0"); // v1709
+     return NVNGX_RESULT_OK;
+   }
+   WARN("NVSDK_NGX_D3D11_GetFeatureRequirements: unsupported feature ", discovery_info->FeatureID);
+@@ -326,6 +346,7 @@ NVSDK_NGX_D3D11_GetFeatureRequirements(
+   return NVNGX_RESULT_FAIL;
+ }
+ 
++#ifdef _WIN32
+ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+                                LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+@@ -339,5 +360,6 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+ 
+   return TRUE;
+ }
++#endif
+ 
+ }; // namespace dxmt
+\ No newline at end of file
+diff --git a/src/nvngx/nvngx.hpp b/src/nvngx/nvngx.hpp
+index 8e9ea81..20f7838 100644
+--- a/src/nvngx/nvngx.hpp
++++ b/src/nvngx/nvngx.hpp
+@@ -34,7 +34,7 @@ enum NVNGX_PERFQUALITY: unsigned int {
+   NVNGX_PERFQUALITY_DLAA,
+ };
+ 
+-class NVNGXParameter { // vtable seems to be inconsistent?
++class NVNGXParameter {
+ public:
+   virtual void Set(const char *name, void *value) = 0;
+   virtual void Set(const char *name, ID3D12Resource *value) = 0;
+@@ -47,10 +47,10 @@ public:
+ 
+   virtual NVNGX_RESULT Get(const char *name, void **out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, ID3D12Resource **out) const = 0;
+-  virtual NVNGX_RESULT Get(const char *name, double *out) const = 0;
+-  virtual NVNGX_RESULT Get(const char *name, unsigned int *out) const = 0;
+-  virtual NVNGX_RESULT Get(const char *name, int *out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, ID3D11Resource **out) const = 0;
++  virtual NVNGX_RESULT Get(const char *name, int *out) const = 0;
++  virtual NVNGX_RESULT Get(const char *name, unsigned int *out) const = 0;
++  virtual NVNGX_RESULT Get(const char *name, double *out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, float *out) const = 0;
+   virtual NVNGX_RESULT Get(const char *name, unsigned long long *out) const = 0;
+ 
+@@ -91,6 +91,7 @@ struct NVNGX_FeatureRequirement {
+ #define NVNGX_Parameter_Reset "Reset"
+ #define NVNGX_Parameter_ExposureTexture "ExposureTexture"
+ #define NVNGX_Parameter_DLSS_Pre_Exposure "DLSS.Pre.Exposure"
++#define NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Mask "DLSS.Input.Bias.Current.Color.Mask"
+ #define NVNGX_Parameter_MV_Scale_X "MV.Scale.X"
+ #define NVNGX_Parameter_MV_Scale_Y "MV.Scale.Y"
+ #define NVNGX_Parameter_Jitter_Offset_X "Jitter.Offset.X"
+diff --git a/src/nvngx/nvngx_feature.hpp b/src/nvngx/nvngx_feature.hpp
+index 05f1fd0..3618566 100644
+--- a/src/nvngx/nvngx_feature.hpp
++++ b/src/nvngx/nvngx_feature.hpp
+@@ -17,6 +17,7 @@ struct DLSSFeature : CommonFeature {
+   int quality;
+   int flag;
+   int enable_output_subrects;
++  bool evaluated; // false: there is no history yet
+ };
+ 
+ }
+\ No newline at end of file
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2776e47..5eb591f 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1439,6 +1439,12 @@ _MTLDevice_newTemporalScaler(void *obj) {
+   }
+   #endif
+   desc.autoExposureEnabled = info->auto_exposure;
++  if (@available(macOS 14.4, *)) {
++    if (info->reactive_mask_format != WMTPixelFormatInvalid) {
++      desc.reactiveMaskTextureEnabled = YES;
++      desc.reactiveMaskTextureFormat = to_metal_pixel_format(info->reactive_mask_format);
++    }
++  }
+ 
+   struct sigaction old_action[sizeof(SIGNALS) / sizeof(int)], new_action;
+   if (@available(macOS 16, *)) {} else {
+@@ -1497,6 +1503,9 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
+   scaler.jitterOffsetX = props->jitter_offset_x;
+   scaler.jitterOffsetY = props->jitter_offset_y;
+   scaler.preExposure = props->pre_exposure;
++  if (@available(macOS 14.4, *)) {
++    scaler.reactiveMaskTexture = (id<MTLTexture>)props->reactive_mask;
++  }
+   [scaler encodeToCommandBuffer:cmdbuf];
+   return STATUS_SUCCESS;
+ }
+@@ -1616,7 +1625,10 @@ _MTLDevice_supportsFXSpatialScaler(void *obj) {
+ static NTSTATUS
+ _MTLDevice_supportsFXTemporalScaler(void *obj) {
+   struct unixcall_generic_obj_uint64_ret *params = obj;
+-  params->ret = [MTLFXTemporalScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle];
++  id<MTLDevice> device = (id<MTLDevice>)params->handle;
++  // scalers are always created for a content scale of up to 3 (MTLD3D11ContextExt::TemporalUpscale)
++  params->ret = [MTLFXTemporalScalerDescriptor supportsDevice:device] &&
++                [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device] >= 3.0f;
+   return STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 97fffc7..3efa13d 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1708,6 +1708,7 @@ struct WMTFXTemporalScalerInfo {
+   bool auto_exposure;
+   bool input_content_properties_enabled;
+   bool requires_synchronous_initialization;
++  enum WMTPixelFormat reactive_mask_format; // WMTPixelFormatInvalid: no reactive mask
+ };
+ 
+ struct WMTFXSpatialScalerInfo {
+@@ -1733,6 +1734,7 @@ struct WMTFXTemporalScalerProps {
+   float jitter_offset_x;
+   float jitter_offset_y;
+   float pre_exposure;
++  obj_handle_t reactive_mask; // can be null
+ };
+ 
+ WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(

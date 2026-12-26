@@ -1,5 +1,5 @@
-// version.dll's ANSI functions: the version resource of an .exe or .dll, read from the file on the host. God of War
-// reads its own build number this way and doesn't start without it. The wide functions (win32_more.c, apiset.c)
+// version.dll's ANSI functions: the version resource of an .exe or .dll, read from the file on the host. A game
+// may read its own build number this way and not start without it. The wide functions (win32_more.c, apiset.c)
 // still report that files have no version resource, which the games that call them were ported with.
 #include "rt.h"
 #include <string.h>

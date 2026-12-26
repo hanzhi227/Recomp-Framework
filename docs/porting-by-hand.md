@@ -19,6 +19,10 @@ setup without it, and the reference for a win64 game's settings (`RtGame`).
    | `extra_args` | Arguments always passed to the game |
    | `cloud_save_dir`, `cloud_prefix` | Optional Steam Cloud sync of a save folder |
    | `auto_cloud_folder`, `auto_cloud_create`, `auto_cloud_carry`, `auto_cloud_needs_nsr`, `auto_cloud_merge` | Optional: saves shared with the Windows version through Steam Auto-Cloud. The guest's `Saved Games\<auto_cloud_folder>` becomes a link into the compatibility tool's prefix, which Steam for Mac syncs (`runtime/autocloud.c`); `<PREFIX>_LOCAL_SAVES=1` keeps saves local |
+   | `auto_cloud_account_save`, `auto_cloud_unstarted_size` | Optional, with `auto_cloud_folder`: the rule covers this one file in a folder per account (`Saved Games\<auto_cloud_folder>\<account number>\game.sav`). Off until the player turns it on, and two different saves are the player's choice: see [Steam Play](steam-play.md#sharing-one-save-with-windows) |
+   | `dxmt_options` | Optional, with `D3D11_BACKEND = dxmt`: DXMT options the game needs, e.g. `"d3d11.relaxedBarriers=True;d3d11.pipelinePrewarm=True"`; `third_party/dxmt/dxmt.conf` lists them. The player's `DXMT_CONFIG` wins |
+   | `ngx_functions` | Optional, with `DXMT_NVNGX = 1`: draws the game's DLSS setting with Apple's MetalFX (`runtime/optional/ngx_dxmt.c`) |
+   | `borderless_fullscreen_space` | Optional: a borderless window goes into a full-screen space of its own, which Game Mode needs (with `APP_FLAGS = --game-mode`) |
    | `image` | Optional executable image in the app's `Resources`, loaded instead of the game folder's exe (e.g. a DRM-free copy made at build time; `make_app.py --resource`) |
    | `gl_extensions` | OpenGL games: extra names for `GL_EXTENSIONS` the engine checks for |
    | `steam_offline_logged_off`, `offline_no_http` | Opt-in, for when the Steam layer runs offline: `BLoggedOn` reports false (as Steam in offline mode does), and WinHTTP reports itself unavailable, so the game makes no web requests |
@@ -35,7 +39,8 @@ setup without it, and the reference for a win64 game's settings (`RtGame`).
 6. Implement missing Windows functions as the game needs them. Calls to unimplemented imports are logged. For
    vendor libraries a Mac doesn't have, the framework has stand-ins a game turns on in its Makefile, e.g.
    `FW_OPTIONAL = amd_ags cuda`: `amd_ags` (AMD GPU Services), `cuda` (the CUDA 4.0 runtime with no device),
-   `geforce_experience` (GfeSDK) and `msdmo` (`runtime/optional/`).
+   `geforce_experience` (GfeSDK), `msdmo` and `scepad` (Sony's libScePad: DualShock 4 and DualSense controllers through
+   GameController, no longer shown as XInput ones; don't translate the DLL then) (`runtime/optional/`).
 7. Optionally register the app with NSR, so it starts from the game's own Steam entry (see below).
 
 Requirements:

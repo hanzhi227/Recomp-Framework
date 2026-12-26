@@ -23,6 +23,9 @@ DXMT_LLVM = $$(cd $(DXMT_LLVM_DIR) && pwd -P)/install
 # Like the runtime and KosmicKrisp, the libraries target the app's minimum macOS. Meson keeps these from the first
 # setup: remove $(DXMT_BUILD) after changing MACOS_MIN.
 DXMT_MIN = -mmacosx-version-min=$(MACOS_MIN)
+# DXMT_NVNGX = 1: also nvngx.dylib, the functions of NVIDIA's nvngx.dll with which a game draws DLSS super resolution,
+# here on Apple's MetalFX (win64/runtime/optional/ngx_dxmt.c). Empty: it is neither built nor staged.
+DXMT_NVNGX ?=
 dxmt:
 	@test -f $(DXMT_DIR)/meson.build || git -C $(FW) submodule update --init third_party/dxmt
 	@test -f $(DXMT_DIR)/include/native/directx/d3d11.h || \
@@ -45,14 +48,16 @@ dxmt:
 	@test -d $(DXMT_BUILD) || MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) meson setup $(DXMT_BUILD) $(DXMT_DIR) \
 	    --buildtype=release -Dnative_llvm_path="$(DXMT_LLVM)" \
 	    -Dc_args=$(DXMT_MIN) -Dcpp_args=$(DXMT_MIN) -Dc_link_args=$(DXMT_MIN) -Dcpp_link_args=$(DXMT_MIN)
+	$(if $(filter 1,$(DXMT_NVNGX)),meson configure $(DXMT_BUILD) -Denable_nvngx=true)
 	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) meson compile -C $(DXMT_BUILD)
 	rm -rf $(DXMT_STAGE) && mkdir -p $(DXMT_STAGE)
 	cp $(DXMT_BUILD)/src/d3d11/d3d11.dylib $(DXMT_BUILD)/src/dxgi/dxgi.dylib $(DXMT_STAGE)/
 	cp $(DXMT_BUILD)/src/d3d10/d3d10core.dylib $(DXMT_BUILD)/src/nativemetal/winemetal.dylib $(DXMT_STAGE)/
+	$(if $(filter 1,$(DXMT_NVNGX)),cp $(DXMT_BUILD)/src/nvngx/nvngx.dylib $(DXMT_STAGE)/)
 	git -C $(DXMT_DIR) log -1 --format='dxmt %H (%cd)' > $(DXMT_STAGE)/VERSION
 	cp $(DXMT_DIR)/LICENSE $(DXMT_STAGE)/LICENSE-dxmt
 	cat $(FW)/dxmt/patches/*.patch > $(DXMT_STAGE)/PATCHES
 	cp $(DXMT_LLVM_DIR)/src/llvm/LICENSE.TXT $(DXMT_STAGE)/LICENSE-llvm.txt
-	printf 'd3d11.dylib, dxgi.dylib, d3d10core.dylib, winemetal.dylib: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nThey contain parts of LLVM (https://llvm.org), Apache-2.0 license with LLVM exceptions, see LICENSE-llvm.txt.\n' > $(DXMT_STAGE)/THIRD_PARTY.txt
+	printf '$(if $(filter 1,$(DXMT_NVNGX)),nvngx.dylib and )d3d11.dylib, dxgi.dylib, d3d10core.dylib, winemetal.dylib: DXMT (https://github.com/3Shain/dxmt), LGPL 2.1, see LICENSE-dxmt; built from the commit in VERSION with the patches in PATCHES.\nThey contain parts of LLVM (https://llvm.org), Apache-2.0 license with LLVM exceptions, see LICENSE-llvm.txt.\n' > $(DXMT_STAGE)/THIRD_PARTY.txt
 	@cat $(DXMT_STAGE)/VERSION
 .PHONY: dxmt

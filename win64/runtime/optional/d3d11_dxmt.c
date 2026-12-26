@@ -35,6 +35,7 @@
 #undef interface   // the Windows headers' word for struct; here it is a name
 #include "host/process.h"
 #include "host/time.h"
+#include "d3d11_dxmt.h"
 #include "game.h"
 #include "rt.h"
 
@@ -90,13 +91,6 @@ static wchar_t *bridge_wide_text(const uint16_t *text) {
 }
 
 // ---------------- the functions the bridge knows ----------------
-
-typedef void (*BridgeShim)(CPU *c, uint64_t target);
-
-typedef struct {
-    const char *name;   // "ID3D11Device::CreateBuffer"
-    BridgeShim shim;
-} BridgeMethod;
 
 typedef struct BridgeInterface {
     const char *name;
@@ -165,6 +159,12 @@ static void learn_function(uint64_t address, const BridgeMethod *method) {
     known[slot].name = method->name;
     atomic_store(&known[slot].address, address);
     known_count++;
+}
+
+void rt_dxmt_learn_function(void *function, const BridgeMethod *method) {
+    pthread_mutex_lock(&adopt_lock);
+    learn_function((uint64_t)(uintptr_t)function, method);
+    pthread_mutex_unlock(&adopt_lock);
 }
 
 static int is_adopted(void *vtable, const BridgeInterface *interface) {
@@ -461,6 +461,8 @@ static void *open_library(const char *folder, const char *name) {
     return library;
 }
 
+void rt_ngx_install(const char *dxmt_folder);   // ngx_dxmt.c
+
 static void open_libraries(void) {
     char folder[PATH_MAX];
     if (!find_dxmt_folder(folder, sizeof folder)) {
@@ -474,6 +476,12 @@ static void open_libraries(void) {
         if (*cursor == '/')
             *cursor = '\\';
     setenv("DXMT_APP_PATH", program, 0);
+    if (rt_game.dxmt_options) {
+        const char *from_user = getenv("DXMT_CONFIG");
+        char options[4096];   // of two values for an option, DXMT takes the last
+        snprintf(options, sizeof options, "%s;%s", rt_game.dxmt_options, from_user ? from_user : "");
+        setenv("DXMT_CONFIG", options, 1);
+    }
     // In this order: d3d11 needs dxgi and both need winemetal, which the loader finds by name once it is loaded.
     void *winemetal = open_library(folder, "winemetal.dylib");
     void *dxgi = open_library(folder, "dxgi.dylib");
@@ -487,6 +495,8 @@ static void open_libraries(void) {
     host_create_factory2 = (CreateFactory2Function)dlsym(dxgi, "CreateDXGIFactory2");
     rt_unknown_call = call_known_function;
     rt_log("[d3d11] Direct3D 11 on DXMT, from %s\n", folder);
+    if (rt_game.ngx_functions)
+        rt_ngx_install(folder);
 }
 
 // ---------------- the game's window ----------------

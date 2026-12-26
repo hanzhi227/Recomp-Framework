@@ -22,7 +22,8 @@ typedef struct {
     // Quit asks every window to close the first time only: a second Quit, or one before any window exists, ends the
     // app at once. 0: every Quit asks, and the app never ends that way.
     int second_quit_ends;
-    // a "Toggle Full Screen" menu item (Cmd-Ctrl-F) for the key window, before Quit (windows with fullscreen_space)
+    // a "Toggle Full Screen" menu item (Cmd-Ctrl-F) for the key window, before Quit (windows with fullscreen_space or
+    // covering_in_space)
     int fullscreen_menu_item;
 } HostApp;
 
@@ -51,6 +52,9 @@ double host_refresh_hz(void);
 void host_active_screen_points(int *width, int *height);
 // The size in pixels of the display with the most pixels (a HiDPI display counts its backing pixels).
 void host_largest_screen_pixels(int *width, int *height);
+// The height, in desktop points, of the strip at the top of the main display that a fullscreen space leaves out: the
+// one beside a MacBook's camera. 0 on other displays and hosts. After host_app_start.
+double host_fullscreen_space_top(void);
 
 // ---------------- windows ----------------
 
@@ -74,6 +78,11 @@ typedef struct {
     // picture its aspect in any window, fullscreen and on Retina screens. 0: the content's own layer, its contents
     // scaled to fit
     int fitted_drawable;
+    // macOS: host_window_place_covering puts the window in a fullscreen space of its own (Game Mode needs one) instead
+    // of over the desktop. The picture is fitted to the space, which ends below a MacBook's camera, and "Toggle Full
+    // Screen" shows it in an ordinary window and back. The runtime hears nothing of either: to it the window covers
+    // the screen until host_window_place. 0: over the desktop
+    int covering_in_space;
 } HostWindowStyle;
 
 typedef struct {

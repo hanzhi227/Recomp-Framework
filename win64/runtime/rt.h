@@ -34,6 +34,7 @@ void rt_check_game_files(const char *exe, const char *game_dir);
 // autocloud.c: links the save folder into Steam's prefix when rt_game.auto_cloud_folder asks for it
 void rt_auto_cloud_start(const char *game_dir);
 int rt_auto_cloud_linked(void);
+uint32_t rt_steam_account(void);   // steam.c: the number in the account's save folder names, 0 when offline
 uint64_t rt_host_fn(gfn f, const char *name);
 const char *rt_host_name(uint64_t address);
 gfn rt_find_func(uint64_t address);

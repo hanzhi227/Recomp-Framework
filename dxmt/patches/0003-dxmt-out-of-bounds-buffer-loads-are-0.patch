@@ -15,7 +15,7 @@ index 9c4b6f3..f4b93de 100644
  #define __AIRCONV_H
  
 -#define AIRCONV_VERSION 32
-+#define AIRCONV_VERSION 3203 // 32 with ZeroIfOutOfBounds and one bounds check for each structured load
++#define AIRCONV_VERSION 3204 // 32 with the framework's patches: raise it when one changes the translated shaders
  
  #ifdef __cplusplus
  #include <string>
