@@ -136,10 +136,11 @@ API(runtime, _cexit) {
 API(runtime, _c_exit) {
 }
 API(runtime, exit) {
+    int code = (int)A0;   // the exit functions may overwrite the register
     run_exit_fns(c);
-    rt_log("[ucrt] exit(%d)\n", (int)A0);
+    rt_log("[ucrt] exit(%d)\n", code);
     fflush(NULL);
-    exit((int)A0);
+    exit(code);
 }
 API(runtime, _exit) {
     rt_log("[ucrt] _exit(%d)\n", (int)A0);
