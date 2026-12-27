@@ -1,0 +1,16 @@
+DXMT: no warning for every presented frame
+
+A native build has no semaphores. The swap chain releases the one it could not create at every present, and each
+release was a line in the log.
+
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -78,6 +78,8 @@
+ inline BOOL ReleaseSemaphore(HANDLE hSemaphore,
+                              LONG   lReleaseCount,
+                              LPLONG lpPreviousCount) {
++  if (!hSemaphore) // CreateSemaphore has warned: not once a frame too
++    return FALSE;
+   dxmt::Logger::warn("ReleaseSemaphore not implemented.");
+   return FALSE;
+ }

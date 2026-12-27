@@ -63,14 +63,15 @@ typedef struct {
     double offset_y;
 } PixelSpace;
 
-static PixelSpace pixel_space(void) {
+static PixelSpace pixel_space(const HostSpot *spot) {   // on the spot's display; NULL: the main one
     PixelSpace space;
-    host_app_pixel_space(&space.points_per_pixel, &space.offset_x, &space.offset_y);
+    host_app_pixel_space(spot, &space.points_per_pixel, &space.offset_x, &space.offset_y);
     return space;
 }
 
 static SDL_Rect pixels_to_points(int x, int y, int width, int height) {
-    PixelSpace space = pixel_space();
+    HostSpot middle = { .in_pixels = 1, .x = x + width / 2.0, .y = y + height / 2.0 };
+    PixelSpace space = pixel_space(&middle);
     SDL_Rect points = {
         .x = (int)lround(space.offset_x + x * space.points_per_pixel),
         .y = (int)lround(space.offset_y + y * space.points_per_pixel),
@@ -82,11 +83,22 @@ static SDL_Rect pixels_to_points(int x, int y, int width, int height) {
 
 static void points_to_pixels(double x, double y, double width, double height, int *pixel_x, int *pixel_y,
                              int *pixel_width, int *pixel_height) {
-    PixelSpace space = pixel_space();
+    HostSpot middle = { .x = x + width / 2, .y = y + height / 2 };
+    PixelSpace space = pixel_space(&middle);
     *pixel_x = (int)lround((x - space.offset_x) / space.points_per_pixel);
     *pixel_y = (int)lround((y - space.offset_y) / space.points_per_pixel);
     *pixel_width = (int)lround(width / space.points_per_pixel);
     *pixel_height = (int)lround(height / space.points_per_pixel);
+}
+
+static PixelSpace window_space(HostWindow *window) {   // UI thread
+    int x, y;
+    int width;
+    int height;
+    SDL_GetWindowPosition(window->window, &x, &y);
+    SDL_GetWindowSize(window->window, &width, &height);
+    HostSpot middle = { .x = x + width / 2.0, .y = y + height / 2.0 };
+    return pixel_space(&middle);
 }
 
 // UTF-8, or else Windows-1252; malloc'd
@@ -253,7 +265,7 @@ static HostMouseState mouse_state(HostWindow *window, float x, float y) {
         state.x = (int)lround((x - window->cover_content.x) / window->cover_points_per_pixel);
         state.y = (int)lround((y - window->cover_content.y) / window->cover_points_per_pixel);
     } else {
-        double points_per_pixel = pixel_space().points_per_pixel;
+        double points_per_pixel = window_space(window).points_per_pixel;
         state.x = (int)lround(x / points_per_pixel);
         state.y = (int)lround(y / points_per_pixel);
     }
@@ -644,8 +656,9 @@ void host_window_center(HostWindow *window) {
 
 static void resize_on_ui(void *context) {
     Request *request = context;
-    SDL_Rect content = pixels_to_points(0, 0, request->width, request->height);
-    SDL_SetWindowSize(request->window->window, content.w, content.h);
+    double points_per_pixel = window_space(request->window).points_per_pixel;
+    SDL_SetWindowSize(request->window->window, (int)lround(request->width * points_per_pixel),
+                      (int)lround(request->height * points_per_pixel));
 }
 
 void host_window_resize(HostWindow *window, int width, int height) {
@@ -777,13 +790,14 @@ void host_window_place(HostWindow *window, int x, int y, int width, int height) 
     host_run_on_ui_thread(place_on_ui, &request);
 }
 
-// SDL's fullscreen on the main display is what covers the screen and hides the menu bar, the Dock or the taskbar.
+// SDL's fullscreen on the pixel rect's display covers the screen and hides the menu bar, the Dock or the taskbar.
 // The content is the largest rect of that display with the aspect ratio asked for, centred.
 static void place_covering_on_ui(void *context) {
     Request *request = context;
     HostWindow *window = request->window;
+    SDL_Rect place = pixels_to_points(request->x, request->y, request->width, request->height);
     SDL_Rect screen;
-    if (!SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &screen))
+    if (!SDL_GetDisplayBounds(SDL_GetDisplayForRect(&place), &screen))
         return;
     double points_per_pixel = fmin((double)screen.w / request->width, (double)screen.h / request->height);
     window->cover_points_per_pixel = points_per_pixel;
@@ -797,8 +811,8 @@ static void place_covering_on_ui(void *context) {
     request->flag = 1;
 }
 
-int host_window_place_covering(HostWindow *window, int width, int height) {
-    Request request = { .window = window, .width = width, .height = height };
+int host_window_place_covering(HostWindow *window, int x, int y, int width, int height) {
+    Request request = { .window = window, .x = x, .y = y, .width = width, .height = height };
     host_run_on_ui_thread(place_covering_on_ui, &request);
     return request.flag;
 }
@@ -871,7 +885,7 @@ static void frame_insets_on_ui(void *context) {
         int right;
         if (!SDL_GetWindowBordersSize(window->window, &top, &left, &bottom, &right))
             continue;
-        double pixels_per_point = 1.0 / pixel_space().points_per_pixel;
+        double pixels_per_point = 1.0 / pixel_space(NULL).points_per_pixel;
         request->x = (int)lround(left * pixels_per_point);
         request->y = (int)lround(top * pixels_per_point);
         request->width = (int)lround(right * pixels_per_point);
@@ -905,7 +919,8 @@ void host_cursor_position(int *x, int *y) {
 }
 
 void host_cursor_move(int x, int y) {
-    PixelSpace space = pixel_space();
+    HostSpot spot = { .in_pixels = 1, .x = x, .y = y };
+    PixelSpace space = pixel_space(&spot);
     host_mouse_warp(space.offset_x + x * space.points_per_pixel, space.offset_y + y * space.points_per_pixel);
 }
 
@@ -931,7 +946,7 @@ static void cursor_new_on_ui(void *context) {
     SDL_Surface *image = SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_BGRA32, (void *)request->bgra, width * 4);
     if (!image)
         return;
-    double points_per_pixel = pixel_space().points_per_pixel;
+    double points_per_pixel = pixel_space(NULL).points_per_pixel;
     SDL_Surface *base = image;
     if (points_per_pixel < 1) {
         int point_width = (int)fmax(1, lround(width * points_per_pixel));

@@ -7,6 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "host/time.h"
+#include "host/timer.h"
 #include <malloc/malloc.h>
 #include <sched.h>
 #include <errno.h>
@@ -233,6 +234,13 @@ void I_kernel32_dll_SleepEx(CPU *c) {
     else
         sched_yield();
     RET(0);
+}
+// For a game's own frame limiter, which spins on the clock until the frame's time is up (a core at 100%): with ms left,
+// sleeps through all but the last one and leaves that to the loop, so frames keep the length the game gives them. A
+// patch calls it inside the loop (patches.txt).
+void rt_sleep_before_spin(double ms) {
+    if (ms > 1.1 && ms < 1000)
+        host_sleep_exact((uint64_t)((ms - 1) * 1e6));
 }
 // The engine waits for frame/job completion in `while (flag) SwitchToThread();` loops. Yielding in a tight
 // loop keeps a core busy (and on Apple Silicon competes with the job workers for performance cores), so once a

@@ -100,7 +100,9 @@ static inline uint64_t make_param(int32_t low, int32_t high) {
     return (uint64_t)(uint16_t)low | (uint64_t)(uint16_t)high << 16;
 }
 
-int rt_primary_rect(int32_t rect[4]);   // display.c
+int rt_primary_rect(int32_t rect[4]);   // display.c, and the two below
+uint64_t rt_monitor_of(int32_t left, int32_t top, int32_t width, int32_t height);
+int rt_monitor_rect(uint64_t monitor, int32_t rect[4]);
 void rt_raw_key(uint32_t scan, int extended, uint32_t vk, int down);   // rawinput.c
 
 // ---------------- classes ----------------
@@ -1048,6 +1050,24 @@ void *rt_window_metal_layer(uint64_t hwnd) {
     while (win && !toplevel(win))
         win = win_get(win->parent);
     return win && win->ns ? cocoa_window_layer(win->ns) : NULL;
+}
+
+// From the rect of the window's last event, without asking the UI thread: games and Direct3D ask on any thread, some
+// while the main one waits for them. No window: the primary display.
+uint64_t rt_window_monitor(uint64_t hwnd) {
+    int x = 0, y = 0, width = 0, height = 0;
+    pthread_mutex_lock(&windows_mutex);   // another thread may destroy the window
+    Win *win = win_get(hwnd);
+    while (win && !toplevel(win))
+        win = win_get(win->parent);
+    if (win) {
+        x = win->x;
+        y = win->y;
+        width = win->cw;
+        height = win->ch;
+    }
+    pthread_mutex_unlock(&windows_mutex);
+    return rt_monitor_of(x, y, width, height);
 }
 
 // client size in pixels of the top-level window that contains hwnd (for the GL drawable, opengl.m)
@@ -2038,7 +2058,7 @@ int rt_cursor_moved(int dx, int dy) {
         int32_t bounds[4];
         if (clip_on)
             memcpy(bounds, clip_rect, 16);
-        else
+        else if (!rt_monitor_rect(rt_window_monitor(g_active), bounds))
             rt_primary_rect(bounds);
         virtual_cursor_x += dx;
         virtual_cursor_y += dy;

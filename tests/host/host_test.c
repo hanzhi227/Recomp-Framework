@@ -80,6 +80,11 @@ static void count_call(void *context) {
 static void test_timers(void) {
     printf("timers\n");
     atomic_store(&timer_calls, 0);
+    uint64_t asleep = host_uptime_ns();
+    host_sleep_exact(8 * 1000000ull);
+    asleep = host_uptime_ns() - asleep;
+    printf("        an exact sleep of 8 ms took %.2f ms\n", (double)asleep / 1e6);
+    expect(asleep >= 8 * 1000000ull && asleep < 100 * 1000000ull, "an exact sleep lasts as long as asked");
     HostTimer *once = host_timer_start(20 * 1000000ull, 0, count_call, NULL);
     expect(once != NULL, "a one-shot timer starts");
     sleep_ms(5);
@@ -370,7 +375,8 @@ static void test_wait(void) {
 // ---------------- windows ----------------
 
 // the test's pixels are the desktop's points
-void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *offset_y) {
+void host_app_pixel_space(const HostSpot *spot, double *points_per_pixel, double *offset_x, double *offset_y) {
+    (void)spot;
     *points_per_pixel = 1;
     *offset_x = 0;
     *offset_y = 0;
@@ -671,7 +677,7 @@ static void test_covering_in_space(void) {
     HostWindowStyle borderless = { 0 };
     HostWindow *window = host_window_new(200, 220, 640, 480, titled, "host test", &window_events, &seen);
     host_window_set_style(window, borderless);
-    expect(host_window_place_covering(window, 1600, 1000), "a window is placed covering the screen");
+    expect(host_window_place_covering(window, 0, 0, 1600, 1000), "a window is placed covering the screen");
     int x, y, width, height;
     host_window_content(window, &x, &y, &width, &height);
     expect(abs(width * 1000 - height * 1600) <= 1600, "its picture keeps the aspect asked for");

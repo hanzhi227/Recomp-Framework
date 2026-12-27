@@ -1,0 +1,16 @@
+DXMT: interface ids are constants in a native build
+
+__uuidof parsed the id from its text at every use, several times in each draw: 8% of a render thread.
+
+--- a/src/util/com/com_guid.hpp
++++ b/src/util/com/com_guid.hpp
+@@ -99,7 +99,8 @@
+   constexpr GUID iid = dxmt::guid::make_guid(guid_str);
+ 
+ # define DXMT_DECLARE_UUIDOF_HELPER(type, guid_str) \
+-  extern "C++" { template <> constexpr GUID __uuidof_helper<type>() { return dxmt::guid::make_guid(guid_str); } } \
++  /* a constant: otherwise the text is parsed at every use, several times in each draw */ \
++  extern "C++" { template <> constexpr GUID __uuidof_helper<type>() { constexpr GUID id = dxmt::guid::make_guid(guid_str); return id; } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<type*>() { return __uuidof_helper<type>(); } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<const type*>() { return __uuidof_helper<type>(); } } \
+   extern "C++" { template <> constexpr GUID __uuidof_helper<type&>() { return __uuidof_helper<type>(); } } \

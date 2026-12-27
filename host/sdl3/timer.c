@@ -70,3 +70,7 @@ void host_timer_stop(HostTimer *timer) {
     if (!atomic_compare_exchange_strong(&timer->state, &armed, TIMER_STOPPED))
         free(timer);   // it was TIMER_DONE: the callback is finished with it
 }
+
+void host_sleep_exact(uint64_t ns) {
+    SDL_DelayPrecise(ns);
+}

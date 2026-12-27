@@ -76,14 +76,23 @@ int cocoa_active(void) {
 }
 
 // ---------------- coordinates ----------------
-// Guest pixels -> screen points: point = offset + pixel * scale (top-left origin). Natively scale is
-// 1 / pixels_per_point. After ChangeDisplaySettings(W x H) the primary screen is emulated at W x H: scale fits that
-// mode onto the real screen keeping its aspect ratio, and the offset centres it (black bars fill the rest). With
-// rt_game.borderless_fullscreen_space the real screen is the part of it a fullscreen space has.
+// Guest pixels -> screen points: point = offset + pixel * scale (top-left origin), for each display, as on a Windows
+// desktop where every display has its own density. Natively scale is 1 / pixels_per_point. After
+// ChangeDisplaySettings(W x H) the screen is emulated at W x H: scale fits that mode onto the real screen keeping its
+// aspect ratio, and the offset centres it (black bars fill the rest). With rt_game.borderless_fullscreen_space the
+// primary screen is the part of it a fullscreen space has.
 
-// the emulated mode of the primary display (0: native)
-static int emulated_width;
-static int emulated_height;
+typedef struct {
+    double x, y, width, height;   // on the desktop, in points
+    int pixel_x, pixel_y;         // its top-left corner in guest pixels
+    int native_width, native_height;
+    int mode_width, mode_height;   // the emulated mode (0: native)
+    int pixel_width, pixel_height;   // the mode it has now (screen_at)
+} Screen;
+#define MAX_SCREENS 16
+// The primary one is first and known from the start, its size asked of the host each time; display.c adds the others.
+static Screen screens[MAX_SCREENS];
+static _Atomic int screen_count = 1;
 static double space_top;   // cocoa_fullscreen_space_top; set once, when the app starts
 
 // the primary display's size in points (any thread)
@@ -101,21 +110,81 @@ static double primary_height(void) {
     return height > 0 ? height : 1080;
 }
 
-void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *offset_y) {
-    if (!emulated_width || !emulated_height) {
+static Screen screen_at(int index) {
+    Screen screen = screens[index];
+    if (index == 0) {
+        screen.width = primary_width();
+        screen.height = primary_height();
+        screen.native_width = (int)lround(screen.width * pixels_per_point);
+        screen.native_height = (int)lround(screen.height * pixels_per_point);
+    }
+    int emulated = screen.mode_width && screen.mode_height;
+    screen.pixel_width = emulated ? screen.mode_width : screen.native_width;
+    screen.pixel_height = emulated ? screen.mode_height : screen.native_height;
+    return screen;
+}
+
+// how far, 0 inside. The far edge is outside: it belongs to the display beside this one, if there is one
+static double outside(double position, double start, double size) {
+    return position < start ? start - position : position >= start + size ? position - (start + size) + 1e-6 : 0;
+}
+
+// the display the spot is on, else the nearest one
+static int screen_of(const HostSpot *spot) {
+    int count = atomic_load(&screen_count);
+    int nearest = 0;
+    double nearest_distance = INFINITY;
+    for (int i = 0; spot && i < count; i++) {
+        Screen screen = screen_at(i);
+        double dx = spot->in_pixels ? outside(spot->x, screen.pixel_x, screen.pixel_width)
+                                    : outside(spot->x, screen.x, screen.width);
+        double dy = spot->in_pixels ? outside(spot->y, screen.pixel_y, screen.pixel_height)
+                                    : outside(spot->y, screen.y, screen.height);
+        if (dx * dx + dy * dy < nearest_distance) {
+            nearest_distance = dx * dx + dy * dy;
+            nearest = i;
+        }
+    }
+    return nearest;
+}
+
+static int screen_of_pixels(int x, int y, int width, int height) {
+    HostSpot centre = { .in_pixels = 1, .x = x + width / 2.0, .y = y + height / 2.0 };
+    return screen_of(&centre);
+}
+
+void host_app_pixel_space(const HostSpot *spot, double *points_per_pixel, double *offset_x, double *offset_y) {
+    int index = screen_of(spot);
+    Screen screen = screen_at(index);
+    int width = screen.pixel_width;
+    int height = screen.pixel_height;
+    if (index == 0 && (!screen.mode_width || !screen.mode_height)) {
         *points_per_pixel = 1.0 / pixels_per_point;
         *offset_x = 0;
         *offset_y = 0;
         return;
     }
-    double screen_width = primary_width();
-    double screen_height = primary_height() - space_top;
-    double scale_across = screen_width / emulated_width;
-    double scale_down = screen_height / emulated_height;
+    double top = index == 0 ? space_top : 0;
+    double scale_across = screen.width / width;
+    double scale_down = (screen.height - top) / height;
     double scale = scale_across < scale_down ? scale_across : scale_down;
     *points_per_pixel = scale;
-    *offset_x = (screen_width - emulated_width * scale) / 2;
-    *offset_y = space_top + (screen_height - emulated_height * scale) / 2;
+    *offset_x = screen.x + (screen.width - width * scale) / 2 - screen.pixel_x * scale;
+    *offset_y = screen.y + top + (screen.height - top - height * scale) / 2 - screen.pixel_y * scale;
+}
+
+void cocoa_add_screen(int index, double x, double y, double width, double height, const int32_t pixels[4]) {
+    if (index < 1 || index >= MAX_SCREENS)
+        return;
+    screens[index] = (Screen){ .x = x,
+                               .y = y,
+                               .width = width,
+                               .height = height,
+                               .pixel_x = pixels[0],
+                               .pixel_y = pixels[1],
+                               .native_width = pixels[2] - pixels[0],
+                               .native_height = pixels[3] - pixels[1] };
+    atomic_store(&screen_count, index + 1);
 }
 
 // ---------------- app ----------------
@@ -166,6 +235,7 @@ typedef struct {
     HostWindow *host;
     uint64_t hwnd;
     int titled;
+    int screen;       // the display it is on
     int fullscreen;   // borderless and covering the screen: the guest rect below is reported as-is
     int fullscreen_x;
     int fullscreen_y;
@@ -213,8 +283,30 @@ static void on_resized(void *context, int zoomed) {
     win_from_cocoa(win->hwnd, WM_SIZE, zoomed ? SIZE_MAXIMIZED : SIZE_RESTORED, client_size_param(win));
 }
 
+static void layout(Window *win, int x, int y, int width, int height);
+
+// The display the window is on now, where the player may have taken it. A window that covers the screen covers that one
+// from now on, at its size.
+static void follow_screen(Window *win) {
+    int x;
+    int y;
+    int width;
+    int height;
+    host_window_content(win->host, &x, &y, &width, &height);
+    int index = screen_of_pixels(x, y, width, height);
+    if (index == win->screen)
+        return;
+    win->screen = index;
+    if (!win->fullscreen)
+        return;
+    Screen screen = screen_at(index);
+    layout(win, screen.pixel_x, screen.pixel_y, screen.pixel_width, screen.pixel_height);
+    win_from_cocoa(win->hwnd, WM_SIZE, SIZE_RESTORED, client_size_param(win));
+}
+
 static void on_moved(void *context) {
     Window *win = context;
+    follow_screen(win);
     win_from_cocoa(win->hwnd, WM_MOVE, 0, client_origin_param(win));
 }
 
@@ -326,8 +418,10 @@ static void on_mouse_moved(void *context, double dx_points, double dy_points, co
     static double carried_x;
     static double carried_y;
     count_motion_event(dx_points, dy_points, mouse->time_ns);
-    carried_x += dx_points * pixels_per_point * mouse_scale();
-    carried_y += dy_points * pixels_per_point * mouse_scale();
+    Screen screen = screen_at(win->screen);
+    double density = screen.native_width / screen.width;
+    carried_x += dx_points * density * mouse_scale();
+    carried_y += dy_points * density * mouse_scale();
     int dx = (int)carried_x;
     int dy = (int)carried_y;
     carried_x -= dx;
@@ -378,14 +472,16 @@ static const HostWindowEvents window_events = {
     .key = on_key,
 };
 
-// Place a window at a guest client rect. A borderless window at the screen origin that is at least as wide or as
-// tall as the (possibly emulated) screen is a fullscreen window: it covers the real screen and the game view is
+// Place a window at a guest client rect. A borderless window at its screen's origin that is at least as wide or as
+// tall as that (possibly emulated) screen is a fullscreen window: it covers the real screen and the game view is
 // letterboxed inside at the window's own aspect ratio, rendering at the window's own size.
 static void layout(Window *win, int x, int y, int width, int height) {   // main thread
-    int screen_width = emulated_width ? emulated_width : (int)lround(primary_width() * pixels_per_point);
-    int screen_height = emulated_height ? emulated_height : (int)lround(primary_height() * pixels_per_point);
-    int at_origin = x <= 0 && y <= 0;
-    int covers = x + width >= screen_width || y + height >= screen_height;
+    win->screen = screen_of_pixels(x, y, width, height);
+    Screen screen = screen_at(win->screen);
+    int screen_width = screen.pixel_width;
+    int screen_height = screen.pixel_height;
+    int at_origin = x <= screen.pixel_x && y <= screen.pixel_y;
+    int covers = x + width >= screen.pixel_x + screen_width || y + height >= screen.pixel_y + screen_height;
     int fullscreen = !win->titled && at_origin && covers && width > 0 && height > 0;
     // ...and so is a borderless window as large as the screen wherever it was left (a mode emulated after the window
     // was placed: macOS had moved it below the menu bar)
@@ -394,8 +490,8 @@ static void layout(Window *win, int x, int y, int width, int height) {   // main
     int as_large_as_screen = width >= screen_width && height >= screen_height && screen_width > 0;
     if (!fullscreen && !win->titled && as_large_as_screen) {
         fullscreen = 1;
-        x = 0;
-        y = 0;
+        x = screen.pixel_x;
+        y = screen.pixel_y;
     }
     if (fullscreen) {   // the guest rect, as reported while it covers the screen
         win->fullscreen_x = x;
@@ -404,7 +500,7 @@ static void layout(Window *win, int x, int y, int width, int height) {   // main
         win->fullscreen_height = height;
     }
     win->fullscreen = fullscreen;
-    if (fullscreen && !host_window_place_covering(win->host, width, height)) {   // no screen
+    if (fullscreen && !host_window_place_covering(win->host, x, y, width, height)) {   // no screen
         fullscreen = 0;
         win->fullscreen = 0;
         x = asked_x;
@@ -414,8 +510,9 @@ static void layout(Window *win, int x, int y, int width, int height) {   // main
         host_window_place(win->host, x, y, width, height);
     char state[256];
     host_window_describe(win->host, state, sizeof state);
-    rt_log("[cocoa] layout hwnd %llx guest %d,%d %dx%d (screen %dx%d%s) -> %s, %s\n", (unsigned long long)win->hwnd, x,
-           y, width, height, screen_width, screen_height, emulated_width ? " emulated" : "",
+    rt_log("[cocoa] layout hwnd %llx guest %d,%d %dx%d (screen %d: %dx%d%s) -> %s, %s\n",
+           (unsigned long long)win->hwnd, x, y, width, height, win->screen + 1, screen_width, screen_height,
+           screen.mode_width ? " emulated" : "",
            fullscreen ? "FULLSCREEN" : "windowed", state);
 }
 
@@ -585,10 +682,11 @@ void cocoa_mouse_delta(int *dx, int *dy) {
 }
 
 // ---------------- the emulated display mode ----------------
-// ChangeDisplaySettings for the primary screen; 0 x 0 restores the native mode. Windows keep their guest rects;
-// window.c re-applies them afterwards.
+// ChangeDisplaySettings for a screen; 0 x 0 restores the native mode. Windows keep their guest rects; window.c
+// re-applies them afterwards.
 
 typedef struct {
+    int index;
     int width;
     int height;
 } Mode;
@@ -596,13 +694,15 @@ typedef struct {
 static void virtual_screen_work(void *context) {   // main thread
     Mode *mode = context;
     start_app(NULL);
-    emulated_width = mode->width;
-    emulated_height = mode->height;
+    screens[mode->index].mode_width = mode->width;
+    screens[mode->index].mode_height = mode->height;
     host_windows_reset_layer_density();
 }
 
-void cocoa_set_virtual_screen(int width, int height) {
-    Mode mode = { .width = width, .height = height };
+void cocoa_set_virtual_screen(int index, int width, int height) {
+    if (index < 0 || index >= MAX_SCREENS)
+        return;
+    Mode mode = { .index = index, .width = width, .height = height };
     host_run_on_ui_thread(virtual_screen_work, &mode);
 }
 

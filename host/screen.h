@@ -74,8 +74,7 @@ void host_window_content_middle(HostWindow *window, double *x, double *y);
 
 // Covering a display without a fullscreen space: the window loses its frame and covers the whole display, with the
 // menu bar and the Dock hidden, and becomes the key window. Its frame and style are kept, and put back exactly by
-// host_window_end_cover. (host_window_place_covering, by contrast, covers the main display and letterboxes the
-// content.)
+// host_window_end_cover. (host_window_place_covering, by contrast, letterboxes the content.)
 void host_window_cover(HostWindow *window, uint32_t display);
 void host_window_end_cover(HostWindow *window);
 // After a display's mode changed: a covering window covers its display again.

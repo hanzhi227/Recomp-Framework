@@ -533,6 +533,7 @@ static inline __attribute__((always_inline)) void call_ind(CPU *c, uint64_t targ
 void bad_insn(CPU *c, uint64_t addr, const char *what);
 void bad_jump(CPU *c, uint64_t target, uint64_t from);
 void missing_func(CPU *c, uint64_t target, uint64_t from);
+void rt_sleep_before_spin(double ms);   // kernel32.c, for patches: a loop that spins on the clock with ms to go
 void cpu_cpuid(CPU *c);
 void cpu_syscall_trap(CPU *c, uint64_t addr);
 

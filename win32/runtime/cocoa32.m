@@ -169,7 +169,8 @@ static int feat(uint32_t feature) {   // rt_game.features (rt32.h RT_F_*)
 int rt_cocoa_client_coords;
 
 // win32's windows sit on the desktop one pixel per point, from its top-left corner
-void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *offset_y) {
+void host_app_pixel_space(const HostSpot *spot, double *points_per_pixel, double *offset_x, double *offset_y) {
+    (void)spot;
     *points_per_pixel = 1;
     *offset_x = 0;
     *offset_y = 0;
@@ -953,7 +954,7 @@ void rt_cocoa_set_size(uint32_t hwnd, int width, int height) {
 }
 
 // Borderless fullscreen (RT_BORDERLESS_FULLSCREEN): the window loses its frame and covers its screen
-// (host_window_cover: host_window_place_covering covers the main screen only and letterboxes the view rather than the
+// (host_window_cover: host_window_place_covering letterboxes the view rather than the
 // layer). (A window without a title bar takes the keyboard: the host's window says it can.)
 static void cover_screen(Window *window) {
     rt_log("[cocoa] the game asks for fullscreen on: the window covers the screen (borderless)");

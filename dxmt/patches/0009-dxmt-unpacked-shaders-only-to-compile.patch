@@ -1,0 +1,169 @@
+DXMT: shaders are unpacked only while they are compiled
+
+Every shader a program created stayed unpacked for good, 130 KB each: 3.3 GB in a game that creates 25,000 and draws
+with a tenth of them. Now the bytecode is kept, compressed, and a compilation unpacks it for as long as it takes.
+
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -71,7 +71,6 @@
+ 
+   class CachedSM50Shader final : public Shader {
+     PipelineCache *cache;
+-    sm50_shader_t shader = nullptr;
+     Sha1Digest sha1_;
+     MTL_SHADER_REFLECTION reflection_;
+     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+@@ -82,33 +81,28 @@
+   public:
+     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred,
+                      const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection)
+-        : cache(cache), shader(shader_transferred), sha1_(hash),
+-          reflection_(reflection) {
++        : cache(cache), sha1_(hash), reflection_(reflection) {
+       if (reflection_.NumConstantBuffers + reflection_.NumArguments) {
+         arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)malloc(
+             sizeof(MTL_SM50_SHADER_ARGUMENT) *
+             (reflection_.NumConstantBuffers + reflection_.NumArguments));
+-        SM50GetArgumentsInfo(shader, arguments_info_buffer,
++        SM50GetArgumentsInfo(shader_transferred, arguments_info_buffer,
+                              arguments_info_buffer +
+                                  reflection_.NumConstantBuffers);
+       } else {
+         arguments_info_buffer = nullptr;
+       }
++      SM50Destroy(shader_transferred);
+     }
+ 
+-    ~CachedSM50Shader() {
+-      if (shader) {
+-        SM50Destroy(shader);
+-        if (arguments_info_buffer)
+-          free(arguments_info_buffer);
+-        shader = nullptr;
+-      }
+-    };
++    ~CachedSM50Shader() { free(arguments_info_buffer); };
++
++    PackedBytecode code;
+ 
+     CachedSM50Shader(CachedSM50Shader &&moved) = delete;
+     CachedSM50Shader(const CachedSM50Shader &copy) = delete;
+ 
+-    virtual sm50_shader_t handle() { return shader; };
++    virtual UnpackedShader handle() { return UnpackedShader(code); };
+     virtual MTL_SHADER_REFLECTION &reflection() { return reflection_; }
+     virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
+       return arguments_info_buffer;
+@@ -238,6 +232,7 @@
+         return shaders_.at(sha1).get();
+       }
+     }
++    PackedBytecode code(pBytecode, BytecodeLength);
+     sm50_error_t err;
+     sm50_shader_t sm50;
+     MTL_SHADER_REFLECTION reflection;
+@@ -254,6 +249,7 @@
+       if (result != shaders_.end()) {
+         return shaders_.at(sha1).get();
+       }
++      shader->code = std::move(code);
+ #ifdef DXMT_DEBUG
+       shader->bytecode = malloc(BytecodeLength);
+       shader->bytecode_length = BytecodeLength;
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -27,6 +27,10 @@
+   virtual ManagedShader GetManagedShader() = 0;
+ };
+ 
++#ifdef __APPLE__
++#include <compression.h>
++#endif
++
+ namespace dxmt {
+ 
+ class NullD3D10Shader {
+@@ -214,11 +218,70 @@
+   virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
+ };
+ 
++/** A shader's bytecode, compressed: a game can have tens of thousands, most of which it never draws with. */
++class PackedBytecode {
++  std::vector<char> data_;
++  size_t length_ = 0;
++
++public:
++  PackedBytecode() = default;
++  PackedBytecode(const void *bytecode, size_t length) : length_(length) {
++    auto kept = (const char *)bytecode;
++    auto size = length;
++#ifdef __APPLE__
++    std::vector<char> packed(length);
++    // 0 if it doesn't get smaller, and it's kept as it is
++    if (auto packed_size = length > 1 ? compression_encode_buffer(
++            (uint8_t *)packed.data(), length - 1, (const uint8_t *)bytecode, length, nullptr, COMPRESSION_LZ4
++        ) : 0) {
++      kept = packed.data();
++      size = packed_size;
++    }
++#endif
++    data_ = {kept, kept + size};
++  }
++  std::vector<char> unpack() const {
++    if (data_.size() == length_)
++      return data_;
++    std::vector<char> bytecode(length_);
++#ifdef __APPLE__
++    compression_decode_buffer(
++        (uint8_t *)bytecode.data(), length_, (const uint8_t *)data_.data(), data_.size(), nullptr, COMPRESSION_LZ4
++    );
++#endif
++    return bytecode;
++  }
++};
++
++/** A shader unpacked for the converter, for as long as this exists: a hundred kilobytes, for some games' tens of
++thousands of shaders gigabytes, and nothing needs one but a compilation. */
++class UnpackedShader {
++  sm50_shader_t shader_ = nullptr;
++
++public:
++  UnpackedShader(const PackedBytecode &packed) {
++    auto bytecode = packed.unpack();
++    MTL_SHADER_REFLECTION reflection;
++    sm50_error_t err = nullptr;
++    if (SM50Initialize(bytecode.data(), bytecode.size(), &shader_, &reflection, &err)) {
++      ERR("Failed to unpack shader: ", SM50GetErrorMessageString(err));
++      SM50FreeError(err);
++      shader_ = nullptr;
++    }
++  }
++  ~UnpackedShader() {
++    if (shader_)
++      SM50Destroy(shader_);
++  }
++  UnpackedShader(const UnpackedShader &) = delete;
++  operator sm50_shader_t() const { return shader_; }
++};
++
+ class Shader {
+ public:
+   virtual ~Shader() {};
+   /* FIXME: exposed implementation detail */
+-  virtual sm50_shader_t handle() = 0;
++  virtual UnpackedShader handle() = 0;
+   /* FIXME: exposed implementation detail */
+   virtual MTL_SHADER_REFLECTION &reflection() = 0;
+   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -43,6 +43,9 @@
+ 
+ d3d11_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
+ d3d11_link_depends = []
++if host_machine.system() == 'darwin'
++  d3d11_ld_args += '-lcompression'
++endif
+ 
+ d3d11_dll = shared_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
+   name_prefix         : '',

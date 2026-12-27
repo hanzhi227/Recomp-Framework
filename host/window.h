@@ -4,7 +4,8 @@
 //
 // Pixels: the runtime decides how its pixels lie on the desktop, by defining host_app_pixel_space (below). A
 // position on the desktop is then offset + pixels * points_per_pixel, in desktop points from the top-left of the main
-// display, y down. Positions inside a window are pixels from the top-left of its content.
+// display, y down. Displays can differ in density, so the runtime may answer differently for each: a window has the
+// density of the display its centre is on. Positions inside a window are pixels from the top-left of its content.
 //
 // Threads: the calls may come from any thread; their work runs on the host's UI thread (the main thread on macOS),
 // which must be in host_pump or host_app_run for a call from another thread to finish. Events arrive on the UI
@@ -12,8 +13,15 @@
 #pragma once
 #include <stdint.h>
 
-// Defined by the runtime: how its pixels map onto the desktop, asked again for every conversion (any thread).
-void host_app_pixel_space(double *points_per_pixel, double *offset_x, double *offset_y);
+// A place on the desktop, in the runtime's pixels or in points.
+typedef struct {
+    int in_pixels;
+    double x, y;
+} HostSpot;
+
+// Defined by the runtime: how its pixels map onto the desktop on the display at (or nearest to) the spot, NULL for the
+// main display. Asked again for every conversion (any thread).
+void host_app_pixel_space(const HostSpot *spot, double *points_per_pixel, double *offset_x, double *offset_y);
 
 // ---------------- the app ----------------
 
@@ -80,8 +88,8 @@ typedef struct {
     int fitted_drawable;
     // macOS: host_window_place_covering puts the window in a fullscreen space of its own (Game Mode needs one) instead
     // of over the desktop. The picture is fitted to the space, which ends below a MacBook's camera, and "Toggle Full
-    // Screen" shows it in an ordinary window and back. The runtime hears nothing of either: to it the window covers
-    // the screen until host_window_place. 0: over the desktop
+    // Screen" shows it in an ordinary window and back. The runtime hears nothing of either (only of another screen):
+    // to it the window covers the screen until host_window_place. 0: over the desktop
     int covering_in_space;
 } HostWindowStyle;
 
@@ -155,10 +163,11 @@ void host_window_resize(HostWindow *window, int width, int height);
 // finishes later.
 void host_window_set_fullscreen(HostWindow *window, int fullscreen);
 int host_window_is_fullscreen(HostWindow *window);
-// Makes the window cover the main screen, borderless style kept; while it is shown the menu bar and the Dock are
-// hidden. The layer is width x height pixels, as large as fits the screen at that aspect ratio, centred on black.
-// Returns 0 (and does nothing) when there is no screen.
-int host_window_place_covering(HostWindow *window, int width, int height);
+// Makes the window cover the screen the pixel rect is on, borderless style kept; while it is shown the menu bar and the
+// Dock are hidden. The layer is width x height pixels, as large as fits the screen at that aspect ratio, centred on
+// black. With covering_in_space, `moved` tells when the player has taken the window to another screen. Returns 0 (and
+// does nothing) when there is no screen.
+int host_window_place_covering(HostWindow *window, int x, int y, int width, int height);
 // The content's rect in pixels (where it actually is, also for a covering window).
 void host_window_content(HostWindow *window, int *x, int *y, int *width, int *height);
 // Every window's layer back to the pixel space's density (after the pixel space changed).

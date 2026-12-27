@@ -84,6 +84,10 @@ int rt_window_client_size(uint64_t hwnd, int *width, int *height) {
     return 1;
 }
 
+uint64_t rt_window_monitor(uint64_t hwnd) {
+    return hwnd == THE_WINDOW ? THE_MONITOR : 0;
+}
+
 uint64_t rt_monitor_handle(int index) {
     return index == 0 ? THE_MONITOR : 0;
 }

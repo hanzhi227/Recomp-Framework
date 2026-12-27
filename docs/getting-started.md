@@ -154,6 +154,7 @@ A first run rarely gets far. The log says why, and each kind of message has its 
 | `[rt] unimplemented import NAME` | The game called an OS function the runtime doesn't have yet | Implement it in the framework's runtime (`win64/runtime/`, `win32/runtime/`, `mac32/runtime/`) as a pull request, so every game gets it |
 | `[com] unimplemented Class::Method` (win32) | A COM method the runtime stubs | The same, in `win32/runtime/com32.c` |
 | A crash | Usually the game reached code that depends on something the runtime does differently | `recomp crash` (step 6) |
+| A core at 100% in the menus, with a frame rate limit on (win64) | The game's own limiter spins on the clock | Replace the `pause` in its loop, in `patches.txt`: `address rt_sleep_before_spin(milliseconds left);` |
 | The game runs but something is wrong | Engine behaviour that needs the platform it was made for | Replace the function: `native.txt`/`hle.txt` and a C function in `src/` |
 
 Set `RT_STRICT=1` (win32, win64) or `RT32_STRICT=1` (mac32) to stop at the first unimplemented import instead of

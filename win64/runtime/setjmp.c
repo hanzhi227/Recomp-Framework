@@ -10,34 +10,34 @@
 #include <string.h>
 
 // one guest jmp_buf in use: whose it is (buffer address and thread), the host jmp_buf, and the registers at setjmp
-typedef struct {
+typedef struct JmpSlot {
     uint64_t buf;
     uint32_t tid;
     jmp_buf host;
     CPU regs;
-    int used;
+    struct JmpSlot *next;
 } JmpSlot;
-#define JMP_SLOTS 256
-static JmpSlot g_jmp[JMP_SLOTS];
+// By buffer address. A guest buffer never says when it is done with, so slots stay: one for each buffer and thread, and
+// a program comes back to the same few hundred.
+#define JMP_BUCKETS 1024
+static JmpSlot *g_jmp[JMP_BUCKETS];
 static pthread_mutex_t jmp_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread uint32_t sj_value;
 static __thread JmpSlot *sj_resume;
-// the slot of guest buffer buf on thread tid; with alloc, a free one when it has none
+// the slot of guest buffer buf on thread tid; with alloc, a new one when it has none
 static JmpSlot *jmp_find(uint64_t buf, uint32_t tid, int alloc) {
-    JmpSlot *freeslot = NULL;
-    for (int i = 0; i < JMP_SLOTS; i++) {
-        if (g_jmp[i].used && g_jmp[i].buf == buf && g_jmp[i].tid == tid)
-            return &g_jmp[i];
-        if (!g_jmp[i].used && !freeslot)
-            freeslot = &g_jmp[i];
+    JmpSlot **bucket = &g_jmp[(buf >> 4) % JMP_BUCKETS];   // a jmp_buf is 16-byte aligned
+    for (JmpSlot *slot = *bucket; slot; slot = slot->next)
+        if (slot->buf == buf && slot->tid == tid)
+            return slot;
+    JmpSlot *slot = alloc ? calloc(1, sizeof *slot) : NULL;
+    if (slot) {
+        slot->buf = buf;
+        slot->tid = tid;
+        slot->next = *bucket;
+        *bucket = slot;
     }
-    if (alloc && freeslot) {
-        freeslot->used = 1;
-        freeslot->buf = buf;
-        freeslot->tid = tid;
-        return freeslot;
-    }
-    return NULL;
+    return slot;
 }
 jmp_buf *rt_sj_prepare(CPU *c) {
     static jmp_buf dummy;
@@ -47,7 +47,7 @@ jmp_buf *rt_sj_prepare(CPU *c) {
     pthread_mutex_unlock(&jmp_mu);
     c->rax = 0;
     if (!slot) {
-        rt_log("[rt] setjmp: out of slots\n");
+        rt_log("[rt] setjmp: out of memory\n");
         return &dummy;
     }
     slot->regs = *c;

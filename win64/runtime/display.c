@@ -1,7 +1,8 @@
 // user32/gdi32 displays: monitors, display modes and gamma, backed by the host's displays (host/display.h).
 //
 // Every active host display is a monitor. The main display comes first, is primary, and sits at (0,0).
-// Coordinates are in pixels: each display's origin (points) is scaled by that display's pixel density.
+// Coordinates are in pixels: every display has its own density, and the others lie around the primary one's pixels as
+// they do around its points (desktop_pixels). cocoa.c maps each display's pixels onto it.
 // Mode changes are accepted but not performed (the game renders into its window at any size).
 // Gamma ramps are stored and returned. They are only applied to the real display with RT_GAMMA=1,
 // because the host's gamma affects the whole screen, not just the game.
@@ -118,6 +119,15 @@ static int desktop_from_space(const HostDisplay *host, uint32_t *w, uint32_t *h)
     *h = host->current.pixel_height - (uint32_t)lround(top * pixels_per_point);
     return 1;
 }
+// Where a display starts, in pixels: past the primary display's pixels when it is past its points, so that no two
+// displays share pixels.
+// shortcut: with three or more displays of different densities, two on the same side of the primary one can still
+// overlap, upgrade when a game shows it
+static int32_t desktop_pixels(double points, double pixels_per_point, double primary_points, uint32_t primary_pixels) {
+    if (points >= primary_points)
+        return (int32_t)lround(primary_pixels + (points - primary_points) * pixels_per_point);
+    return (int32_t)lround(points * pixels_per_point);
+}
 static void disp_init(void) {
     HostDisplay hosts[MAX_DISPLAYS];
     int count = host_displays(hosts, MAX_DISPLAYS);   // the main display first
@@ -130,8 +140,15 @@ static void disp_init(void) {
         display->hz = mode_hz(host->current.refresh_hz);
         snap_ratio(&display->w, &display->h);
         double scale = host->point_width > 0 ? display->w / host->point_width : 1;
-        display->x = (int32_t)(host->x * scale);
-        display->y = (int32_t)(host->y * scale);
+        if (display_count) {
+            double primary_scale = displays[0].native_w / hosts[0].point_width;
+            display->x = desktop_pixels(host->x, scale, hosts[0].point_width, displays[0].native_w);
+            display->y =
+                desktop_pixels(host->y, scale, displays[0].native_h / primary_scale, displays[0].native_h);
+            int32_t pixels[4] = { display->x, display->y, display->x + (int32_t)display->w,
+                                  display->y + (int32_t)display->h };
+            cocoa_add_screen(display_count, host->x, host->y, display->w / scale, display->h / scale, pixels);
+        }
         // the panel's native size: the largest 1x mode (pixels == points); HiDPI backing sizes such as 6720x3780
         // on a 4K monitor are bigger than the panel and are not real resolutions
         display->panel_w = 0;
@@ -207,7 +224,7 @@ static void disp_init(void) {
         (displays[0].desktop_w != displays[0].native_w || displays[0].desktop_h != displays[0].native_h)) {
         rt_log("[display] desktop %ux%u, scaled to the %ux%u screen\n", displays[0].desktop_w, displays[0].desktop_h,
                displays[0].native_w, displays[0].native_h);
-        cocoa_set_virtual_screen((int)displays[0].desktop_w, (int)displays[0].desktop_h);
+        cocoa_set_virtual_screen(0, (int)displays[0].desktop_w, (int)displays[0].desktop_h);
     }
 }
 static int disp_count(void) {
@@ -327,9 +344,13 @@ void I_user32_dll_MonitorFromRect(CPU *c) {
     int32_t bottom = (int32_t)rd32(rect + RECT_BOTTOM);
     RET(monitor_at(left + (right - left) / 2, top + (bottom - top) / 2, (uint32_t)A1));
 }
-// No real windows yet: every window is on the primary display.
+// The monitor the rect's middle is on, or the nearest one.
+uint64_t rt_monitor_of(int32_t left, int32_t top, int32_t width, int32_t height) {
+    return monitor_at(left + width / 2, top + height / 2, 2);
+}
+// a window is always on some display, whatever the flags say
 void I_user32_dll_MonitorFromWindow(CPU *c) {
-    RET(disp_count() ? mon_handle(0) : 0);
+    RET(rt_window_monitor(A0));
 }
 
 // ---------------- display configuration (CCD: QueryDisplayConfig) ----------------
@@ -658,14 +679,23 @@ void I_user32_dll_EnumDisplaySettingsExA(CPU *c) {
 void I_user32_dll_EnumDisplaySettingsExW(CPU *c) {
     enum_settings(c, 1);
 }
-// ChangeDisplaySettings[Ex]: the primary display's mode is emulated, never really switched. Afterwards the
+// the display's mode, emulated by cocoa.c unless it is the screen's own; the windows follow
+static void apply_mode(int index, const char *why) {
+    const Disp *display = &displays[index];
+    int native = display->w == display->native_w && display->h == display->native_h;
+    rt_log("[display] DISPLAY%d: %s %ux%u%s\n", index + 1, why, display->w, display->h,
+           native ? " (native)" : " (emulated: scaled to the screen)");
+    cocoa_set_virtual_screen(index, native ? 0 : (int)display->w, native ? 0 : (int)display->h);
+    win_relayout();
+}
+// ChangeDisplaySettings[Ex]: the display's mode is emulated, never really switched. Afterwards the
 // game sees the requested size everywhere (metrics, monitor rects, current mode) and cocoa.c scales that
 // mode onto the real screen. A NULL DEVMODE (or the native size) restores the native mode.
-static void change_settings(uint64_t devmode, int wide, uint32_t flags) {
+static void change_settings(int index, uint64_t devmode, int wide, uint32_t flags) {
     const DevmodeLayout *layout = wide ? &DM_W : &DM_A;
-    if (!disp_count())
+    if (index >= disp_count())
         return;
-    Disp *display = &displays[0];
+    Disp *display = &displays[index];
     uint32_t w = display->desktop_w;
     uint32_t h = display->desktop_h;
     if (devmode && (rd32(devmode + layout->fields) & 0x180000u) == 0x180000u) {   // DM_PELSWIDTH | DM_PELSHEIGHT
@@ -682,10 +712,7 @@ static void change_settings(uint64_t devmode, int wide, uint32_t flags) {
         return;
     display->w = w;
     display->h = h;
-    int native = w == display->native_w && h == display->native_h;
-    rt_log("[display] display mode %ux%u%s\n", w, h, native ? " (native)" : " (emulated: scaled to the screen)");
-    cocoa_set_virtual_screen(native ? 0 : (int)w, native ? 0 : (int)h);
-    win_relayout();
+    apply_mode(index, "display mode");
 }
 // For a renderer that stands in for a swap chain: exclusive fullscreen at w x h is that display mode (a D3D swap
 // chain switches it without ChangeDisplaySettings); 0 x 0 is the desktop mode again.
@@ -701,11 +728,7 @@ void display_set_mode(uint32_t w, uint32_t h) {
         return;
     display->w = w;
     display->h = h;
-    int native = w == display->native_w && h == display->native_h;
-    rt_log("[display] display mode %ux%u%s (swap chain)\n", w, h,
-           native ? " (native)" : " (emulated: scaled to the screen)");
-    cocoa_set_virtual_screen(native ? 0 : (int)w, native ? 0 : (int)h);
-    win_relayout();
+    apply_mode(0, "swap chain mode");
 }
 // The desktop itself at w x h (0 x 0: the screen's own size): for a game that runs borderless at the desktop's size
 // and renders at that size whatever resolution is chosen in it. The mode in use follows.
@@ -723,10 +746,7 @@ void display_set_desktop(uint32_t w, uint32_t h) {
     display->desktop_w = w;
     display->h = h;
     display->desktop_h = h;
-    int native = w == display->native_w && h == display->native_h;
-    rt_log("[display] desktop %ux%u%s\n", w, h, native ? " (native)" : " (emulated: scaled to the screen)");
-    cocoa_set_virtual_screen(native ? 0 : (int)w, native ? 0 : (int)h);
-    win_relayout();
+    apply_mode(0, "desktop");
 }
 // sizes of the primary display: [0],[1] the desktop's, [2],[3] the screen's own
 void display_sizes(uint32_t sizes[4]) {
@@ -745,33 +765,31 @@ void display_sizes(uint32_t sizes[4]) {
 // on its own then): when a top-level window gets a title bar while a mode is emulated, go back to the
 // desktop mode, so a windowed 1280x720 game is a 1280x720 window on the real screen, not the whole screen.
 void display_restore_desktop(void) {
-    if (!disp_count())
-        return;
-    Disp *display = &displays[0];
-    if (display->w == display->desktop_w && display->h == display->desktop_h)
-        return;
-    rt_log("[display] titled window: back to the desktop mode %ux%u\n", display->desktop_w, display->desktop_h);
-    display->w = display->desktop_w;
-    display->h = display->desktop_h;
-    int native = display->desktop_w == display->native_w && display->desktop_h == display->native_h;
-    cocoa_set_virtual_screen(native ? 0 : (int)display->desktop_w, native ? 0 : (int)display->desktop_h);
-    win_relayout();
+    int count = disp_count();
+    for (int i = 0; i < count; i++) {
+        Disp *display = &displays[i];
+        if (display->w == display->desktop_w && display->h == display->desktop_h)
+            continue;
+        display->w = display->desktop_w;
+        display->h = display->desktop_h;
+        apply_mode(i, "titled window: back to the desktop mode");
+    }
 }
 // ChangeDisplaySettingsEx(device, DEVMODE*, hwnd, flags, lparam) / ChangeDisplaySettings(DEVMODE*, flags)
 void I_user32_dll_ChangeDisplaySettingsExA(CPU *c) {
-    change_settings(A1, 0, (uint32_t)A3);
+    change_settings(disp_from_name(A0, 0), A1, 0, (uint32_t)A3);
     RET(0);
 }
 void I_user32_dll_ChangeDisplaySettingsExW(CPU *c) {
-    change_settings(A1, 1, (uint32_t)A3);
+    change_settings(disp_from_name(A0, 1), A1, 1, (uint32_t)A3);
     RET(0);
 }
 void I_user32_dll_ChangeDisplaySettingsA(CPU *c) {
-    change_settings(A0, 0, (uint32_t)A1);
+    change_settings(0, A0, 0, (uint32_t)A1);
     RET(0);
 }
 void I_user32_dll_ChangeDisplaySettingsW(CPU *c) {
-    change_settings(A0, 1, (uint32_t)A1);
+    change_settings(0, A0, 1, (uint32_t)A1);
     RET(0);
 }
 

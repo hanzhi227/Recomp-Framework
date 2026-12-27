@@ -1,0 +1,33 @@
+DXMT: a dynamic buffer takes a page only once it is written again
+
+Each took one of 16 KB when it was made, to have room for the next writes, also if the program never wrote it again.
+
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -102,7 +102,12 @@
+       flags.set(BufferAllocationFlag::CpuPlaced);
+ #endif
+     }
+-    auto allocation = buffer_->allocate(flags);
++    // A page only once the program writes to the buffer again: many programs make thousands of small dynamic buffers they
++    // never do that to, and the driver packs small allocations. (A CPU placed one can't be smaller than a page.)
++    auto initial_flags = flags;
++    if (!flags.test(BufferAllocationFlag::CpuPlaced))
++      initial_flags.clr(BufferAllocationFlag::SuballocateFromOnePage);
++    auto allocation = buffer_->allocate(initial_flags);
+     auto &initializer = device->GetDXMTDevice().queue().initializer;
+     if (pInitialData) {
+       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -32,8 +32,8 @@
+ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+     info_(info),
+     flags_(flags) {
+-  // (sub)allocate a minimum of 256B buffer so that texture can be created
+-  info_.length = std::max(info_.length, 256ull);
++  // (sub)allocate a minimum of 256B buffer so that texture can be created, and whole texels of any format
++  info_.length = std::max(align(info_.length, 16), 256ull);
+   suballocation_size_ = info_.length;
+   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= DXMT_PAGE_SIZE) {
+     suballocation_size_ = align(info_.length, 16);

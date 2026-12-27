@@ -557,7 +557,9 @@ int host_window_is_fullscreen(HostWindow *window) {
     return fullscreen;
 }
 
-int host_window_place_covering(HostWindow *window, int width, int height) {
+int host_window_place_covering(HostWindow *window, int x, int y, int width, int height) {
+    (void)x;
+    (void)y;
     host_on_main(^{
         set_content(view_of(window), 0, 0, width, height);
     });

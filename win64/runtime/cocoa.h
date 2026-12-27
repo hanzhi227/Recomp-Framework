@@ -23,7 +23,11 @@ void cocoa_window_set_title(void *w, const char *title);
 void cocoa_window_activate(void *w);
 void *cocoa_window_layer(void *w);   // the CAMetalLayer behind the client area
 void cocoa_frame_insets(int titled, int resizable, int *left, int *top, int *right, int *bottom);
-void cocoa_set_virtual_screen(int w, int h);   // emulated primary display mode (0, 0 = native)
+// Display `index` (1 for the first after the primary one, which cocoa.c knows itself), before any window is made: where
+// it is on the desktop in points, and its rect in guest pixels.
+void cocoa_add_screen(int index, double x, double y, double width, double height, const int32_t pixels[4]);
+// the display's emulated mode (0, 0 = native)
+void cocoa_set_virtual_screen(int index, int w, int h);
 // rt_game.borderless_fullscreen_space: the points at the top of the primary display that the space leaves out; else 0
 double cocoa_fullscreen_space_top(void);
 // host/dialog.h's, once the app is set up (they may come before the first window)
@@ -43,6 +47,7 @@ void cocoa_mouse_delta(int *dx, int *dy);   // raw motion accumulated since the 
 void win_from_cocoa(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam);
 void win_key_from_cocoa(uint64_t hwnd, uint16_t mac_keycode, int down, int repeat, const uint16_t *chars, int nchars);
 void win_set_key(int vk, int down);
+uint64_t rt_window_monitor(uint64_t hwnd);   // window.c: the HMONITOR of the display the window is on
 void win_relayout(void);   // re-apply every top-level window's rect (after a display mode change)
 
 // DirectInput feeds (dinput.c)

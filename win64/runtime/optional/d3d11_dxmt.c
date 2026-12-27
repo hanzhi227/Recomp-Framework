@@ -554,7 +554,8 @@ void macdrv_view_release_metal_view(void *view) {
 // that loaded it, through these functions (DXMT's src/util/wsi_host.hpp describes each): a window's size, and the
 // monitors and their modes, which are the ones the game's user32 calls report (display.c).
 
-int rt_window_client_size(uint64_t hwnd, int *width, int *height);   // window.c
+int rt_window_client_size(uint64_t hwnd, int *width, int *height);   // window.c, and the one below
+uint64_t rt_window_monitor(uint64_t hwnd);
 uint64_t rt_monitor_handle(int index);   // display.c, and the three below
 int rt_monitor_index(uint64_t monitor);
 int rt_monitor_rect(uint64_t monitor, int32_t rect[4]);
@@ -570,10 +571,9 @@ int dxmt_host_window_size(void *window, uint32_t *width, uint32_t *height) {
     return 1;
 }
 
-// As MonitorFromWindow answers the game: every window is on the primary monitor.
+// As MonitorFromWindow answers the game.
 void *dxmt_host_window_monitor(void *window) {
-    (void)window;
-    return (void *)(uintptr_t)rt_monitor_handle(0);
+    return (void *)(uintptr_t)rt_window_monitor((uint64_t)(uintptr_t)window);
 }
 
 void *dxmt_host_monitor(uint32_t index) {
